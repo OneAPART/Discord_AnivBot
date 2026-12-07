@@ -5,8 +5,9 @@ import base64
 import hashlib
 import os
 import secrets
+import sqlite3
 import tempfile
-from asyncio import TimeoutError, to_thread
+from asyncio import Lock, TimeoutError, to_thread
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from html import escape
@@ -16,10 +17,11 @@ from urllib.parse import urlencode, urlsplit
 
 import aiosqlite
 import discord
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import BodyPartReader, ClientError, ClientSession, ClientTimeout, web
 from discord.ext import commands
 
 from db.database import Database, UserProfile
+from db.restore import MAX_UPLOAD_BYTES, RestoreStore
 from utils.validators import normalize_twitter, parse_md_optional, parse_ymd_optional
 
 
@@ -83,6 +85,8 @@ class Dashboard:
         self.db = db
         self.settings = settings
         self.http = http
+        self.restore = RestoreStore(db.path)
+        self.restore_lock = Lock()
         self.login_attempts: dict[str, tuple[float, str]] = {}
         self.sessions: dict[str, tuple[float, Session]] = {}
 
@@ -102,6 +106,9 @@ class Dashboard:
             web.post("/migration/preview", self.preview_transfer),
             web.post("/migration/accept", self.accept_transfer),
             web.post("/migration/backup", self.backup),
+            web.post("/migration/restore", self.queue_restore),
+            web.post("/migration/restore/cancel", self.cancel_restore),
+            web.post("/migration/restore/previous", self.download_previous),
         ])
         return app
 
@@ -375,6 +382,32 @@ class Dashboard:
         csrf = csrf_field(session)
         backup = ""
         if session.user_id in self.settings.operator_ids:
+            if self.restore.pending.exists():
+                restore = f'''
+                    <p class="notice" role="status">復元を予約済みです。次回の Bot 起動時に反映されます。</p>
+                    <form action="/migration/restore/cancel" method="post">{csrf}
+                      <button>復元の予約を取り消す</button>
+                    </form>
+                '''
+            else:
+                restore = f'''
+                    <form action="/migration/restore" method="post" enctype="multipart/form-data">
+                      {csrf}
+                      <label>SQLite バックアップ
+                        <input type="file" name="backup" accept=".db,.sqlite,.sqlite3" required>
+                      </label>
+                      <p>最大64 MiB。次回起動時に全サーバーのデータを置き換え、現在の DB を退避します。</p>
+                      <label class="choice"><input type="checkbox" name="confirm" value="1" required>
+                        次回起動時にこのバックアップから復元する
+                      </label>
+                      <button>バックアップを検証して復元を予約</button>
+                    </form>
+                '''
+            previous = f'''
+                <form action="/migration/restore/previous" method="post">{csrf}
+                  <button>前回の復元直前の DB を取得</button>
+                </form>
+            ''' if self.restore.previous.is_file() else ""
             backup = f'''
                 <section class="card"><h2>稼働ホストの移設</h2>
                   <p>全サーバーのデータを含む SQLite バックアップを取得します。</p>
@@ -382,6 +415,7 @@ class Dashboard:
                     <button>DB バックアップを取得</button>
                   </form>
                 </section>
+                <section class="card migration-sources"><h2>DB を復元</h2>{restore}{previous}</section>
             '''
         transfer = f'''
             <section class="card"><h2>移行コードを発行</h2>
@@ -473,6 +507,74 @@ class Dashboard:
             body=data, content_type="application/vnd.sqlite3",
             headers={"Content-Disposition": 'attachment; filename="anniversary-backup.db"'},
         )
+
+    async def queue_restore(self, request: web.Request) -> web.StreamResponse:
+        session = self.session(request)
+        if session is None or session.user_id not in self.settings.operator_ids:
+            raise web.HTTPForbidden(text="DB 復元の権限がありません。")
+        content_length = request.content_length
+        if content_length is not None and content_length > MAX_UPLOAD_BYTES + 65536:
+            raise restore_too_large(content_length)
+        try:
+            parts = await request.multipart()
+            csrf = await parts.next()
+            if not isinstance(csrf, BodyPartReader) or csrf.name != "csrf":
+                raise web.HTTPForbidden(text="ページを開き直してから操作してください。")
+            value = await csrf.read_chunk()
+            if not csrf.at_eof() or not secrets.compare_digest(value, session.csrf.encode()):
+                raise web.HTTPForbidden(text="ページを開き直してから操作してください。")
+            upload = await parts.next()
+            if not isinstance(upload, BodyPartReader) or upload.name != "backup" or not upload.filename:
+                raise web.HTTPBadRequest(text="SQLite バックアップを選択してください。")
+            with tempfile.TemporaryDirectory(prefix="anniversary-upload-") as directory:
+                path = Path(directory) / "upload.db"
+                size = 0
+                with path.open("wb") as output:
+                    while chunk := await upload.read_chunk(256 * 1024):
+                        size += len(chunk)
+                        if size > MAX_UPLOAD_BYTES:
+                            raise restore_too_large(size)
+                        output.write(chunk)
+                confirmation = await parts.next()
+                if (
+                    not isinstance(confirmation, BodyPartReader) or confirmation.name != "confirm"
+                    or await confirmation.read_chunk() != b"1" or not confirmation.at_eof()
+                ):
+                    raise web.HTTPBadRequest(text="復元の確認欄にチェックしてください。")
+                async with self.restore_lock:
+                    await to_thread(self.restore.queue, path)
+        except FileExistsError:
+            raise web.HTTPConflict(text="復元は予約済みです。先に予約を取り消してください。")
+        except (sqlite3.Error, ValueError, AssertionError):
+            raise web.HTTPBadRequest(text="AnniversaryBot の有効な SQLite バックアップを指定してください。")
+        return web.HTTPSeeOther("/migration")
+
+    async def cancel_restore(self, request: web.Request) -> web.StreamResponse:
+        await self.restore_operator_form(request)
+        async with self.restore_lock:
+            await to_thread(self.restore.cancel)
+        return web.HTTPSeeOther("/migration")
+
+    async def download_previous(self, request: web.Request) -> web.StreamResponse:
+        await self.restore_operator_form(request)
+        if not self.restore.previous.is_file():
+            raise web.HTTPNotFound(text="復元前の DB がありません。")
+        return web.FileResponse(
+            self.restore.previous,
+            headers={"Content-Disposition": 'attachment; filename="anniversary-before-restore.db"',
+                     "Content-Type": "application/vnd.sqlite3"},
+        )
+
+    async def restore_operator_form(self, request: web.Request) -> None:
+        session, _ = await self.authorized_form(request)
+        if session.user_id not in self.settings.operator_ids:
+            raise web.HTTPForbidden(text="DB 復元の権限がありません。")
+
+
+def restore_too_large(size: int) -> web.HTTPRequestEntityTooLarge:
+    return web.HTTPRequestEntityTooLarge(
+        max_size=MAX_UPLOAD_BYTES, actual_size=size, text="バックアップは64 MiB以内にしてください。",
+    )
 
 
 def token_digest(token: str) -> str:

@@ -1,3 +1,4 @@
+from asyncio import get_running_loop
 from dataclasses import replace
 from datetime import date
 from http.cookies import SimpleCookie
@@ -5,15 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import discord
 import aiosqlite
+import discord
 import pytest
+from aiohttp import MultipartWriter, StreamReader
+from aiohttp.base_protocol import BaseProtocol
 from aiohttp.test_utils import make_mocked_request
 from multidict import MultiDict, MultiDictProxy
 
 from cogs.anniversary_cog import AnniversaryCog
 from dashboard import LOGIN_COOKIE, Dashboard, Settings, response_headers, token_digest
 from db.database import Database, UserProfile
+from db.restore import RestoreStore
 from scripts.restore_backup import restore_backup
 
 
@@ -32,13 +36,26 @@ class DashboardClient:
         self.app = app
         self.cookies = SimpleCookie()
 
-    async def request(self, method, path, *, data=None, params=None, headers=None):
+    async def request(self, method, path, *, data=None, params=None, headers=None, multipart=None):
         if params:
             path = f"{path}?{urlencode(params)}"
         cookie = self.cookies.output(header="", sep=";").strip()
-        request = make_mocked_request(
-            method, path, headers={"Cookie": cookie, **(headers or {})}, app=self.app,
-        )
+        request_args = {}
+        headers = {"Cookie": cookie, **(headers or {})}
+        if multipart is not None:
+            body = bytearray()
+
+            async def write(chunk):
+                body.extend(chunk)
+
+            await multipart.write(SimpleNamespace(write=write))
+            protocol = BaseProtocol(get_running_loop())
+            payload = StreamReader(protocol, limit=256 * 1024)
+            payload.feed_data(body)
+            payload.feed_eof()
+            headers.update({"Content-Type": multipart.content_type, "Content-Length": str(len(body))})
+            request_args["payload"] = payload
+        request = make_mocked_request(method, path, headers=headers, app=self.app, **request_args)
         if data is not None:
             request._post = MultiDictProxy(MultiDict(data))
         route = await self.app.router.resolve(request)
@@ -229,6 +246,53 @@ async def test_operator_backup_restores_to_new_database(dashboard, tmp_path):
     assert (await restored.get_shared_profile(42)).name == "Alice"
     with pytest.raises(FileExistsError):
         restore_backup(backup, destination)
+
+
+def restore_form(csrf, contents, *, confirmed=True):
+    body = MultipartWriter("form-data")
+    body.append(csrf).set_content_disposition("form-data", name="csrf")
+    body.append(contents).set_content_disposition("form-data", name="backup", filename="backup.db")
+    if confirmed:
+        body.append("1").set_content_disposition("form-data", name="confirm")
+    return body
+
+
+async def test_web_restore_applies_on_restart_and_keeps_old_database(dashboard, tmp_path):
+    client, app, _, _ = dashboard
+    session, _ = await authorize(client, app)
+    path = "/migration/restore"
+    archived = Database(str(tmp_path / "archive.db"))
+    await archived.init()
+    await archived.set_channel(1, 777)
+    archive = (tmp_path / "archive.db").read_bytes()
+    await app.db.set_channel(1, 100)
+    form = {"csrf": session.csrf}
+
+    response = await client.request("POST", path, multipart=restore_form(session.csrf, archive))
+    assert response.status == 403
+    app.settings = replace(app.settings, operator_ids=frozenset({session.user_id}))
+    assert (await client.request("POST", path, multipart=restore_form("wrong", archive))).status == 403
+    assert (await client.request("POST", path, multipart=restore_form(session.csrf, b"broken"))).status == 400
+    unconfirmed = restore_form(session.csrf, archive, confirmed=False)
+    assert (await client.request("POST", path, multipart=unconfirmed)).status == 400
+    assert not app.restore.pending.exists()
+
+    response = await client.request("POST", path, multipart=restore_form(session.csrf, archive))
+    assert response.status == 303
+    assert (await client.request("POST", path, multipart=restore_form(session.csrf, archive))).status == 409
+    assert (await client.request("POST", f"{path}/cancel", data=form)).status == 303
+    assert not app.restore.pending.exists()
+    assert (await client.request("POST", path, multipart=restore_form(session.csrf, archive))).status == 303
+    assert await app.db.get_channel(1) == 100
+
+    restarted = RestoreStore(app.db.path)
+    assert restarted.apply_pending()
+    assert await app.db.get_channel(1) == 777
+    assert await Database(str(restarted.previous)).get_channel(1) == 100
+    assert not restarted.apply_pending()
+    response = await client.request("POST", f"{path}/previous", data=form)
+    assert response.status == 200
+    assert "anniversary-before-restore.db" in response.headers["Content-Disposition"]
 
 
 async def test_old_database_preserves_profiles_for_opt_in(tmp_path):

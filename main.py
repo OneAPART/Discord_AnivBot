@@ -174,12 +174,15 @@ class AnniversaryBot(commands.Bot):
 
 async def main() -> None:
     from dashboard import Settings, run_dashboard
+    from db.restore import RestoreStore
 
     if not TOKEN:
         raise SystemExit("DISCORD_TOKEN が未設定です。.env を作成してください。")
 
     dashboard_settings = Settings.from_env()
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    if await asyncio.to_thread(RestoreStore(DB_PATH).apply_pending):
+        log.info("Restored the SQLite database from the pending Web GUI backup")
     db = Database(DB_PATH)
     await db.init()
     log.info("DB initialized: %s", DB_PATH)
