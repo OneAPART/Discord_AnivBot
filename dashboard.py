@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import os
 import secrets
 import sqlite3
@@ -20,7 +21,7 @@ import discord
 from aiohttp import BodyPartReader, ClientError, ClientSession, ClientTimeout, web
 from discord.ext import commands
 
-from db.database import Database, UserProfile
+from db.database import Database, UserProfile, can_create_from_profile, profile_source_revision
 from db.restore import MAX_UPLOAD_BYTES, RestoreStore
 from utils.validators import normalize_twitter, parse_md_optional, parse_ymd_optional
 
@@ -31,6 +32,8 @@ SESSION_COOKIE = "anniversary_session"
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_SECONDS = 10 * 60
 CSS_PATH = Path(__file__).with_name("dashboard.css")
+log = logging.getLogger(__name__)
+PROFILE_PAGE_SIZE = 25
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,10 @@ class Dashboard:
             web.post("/migration/restore", self.queue_restore),
             web.post("/migration/restore/cancel", self.cancel_restore),
             web.post("/migration/restore/previous", self.download_previous),
+            web.get("/migration/profiles", self.operator_profiles),
+            web.get("/migration/profiles/detail", self.operator_profile_detail),
+            web.post("/migration/profiles/merge", self.operator_profile_merge),
+            web.post("/migration/profiles/create", self.operator_profile_create),
         ])
         return app
 
@@ -409,6 +416,10 @@ class Dashboard:
                 </form>
             ''' if self.restore.previous.is_file() else ""
             backup = f'''
+                <section class="card migration-sources"><h2>プロフィール管理</h2>
+                  <p>保存済みの登録を照会し、初回の共通プロフィールを作成できます。</p>
+                  <a href="/migration/profiles">プロフィール照会・名寄せ</a>
+                </section>
                 <section class="card"><h2>稼働ホストの移設</h2>
                   <p>全サーバーのデータを含む SQLite バックアップを取得します。</p>
                   <form action="/migration/backup" method="post">{csrf}
@@ -569,6 +580,186 @@ class Dashboard:
         session, _ = await self.authorized_form(request)
         if session.user_id not in self.settings.operator_ids:
             raise web.HTTPForbidden(text="DB 復元の権限がありません。")
+
+    def profile_operator(self, session: Session | None) -> Session:
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        if session.user_id not in self.settings.operator_ids:
+            raise web.HTTPForbidden(text="プロフィール管理の権限がありません。")
+        return session
+
+    async def operator_profiles(self, request: web.Request) -> web.Response:
+        session = self.profile_operator(self.session(request))
+        query = request.query.get("q", "").strip()
+        if len(query) > 80:
+            raise web.HTTPBadRequest(text="検索条件は80文字以内にしてください。")
+        pending = request.query.get("pending") == "1"
+        after = snowflake(request.query["after"]) if "after" in request.query else 0
+        accounts = await self.db.list_profile_accounts(
+            query, after, PROFILE_PAGE_SIZE + 1, pending_only=pending,
+        )
+        summary = await self.db.preview_profile_merge()
+        rows = []
+        for user_id, name, shared, count in accounts[:PROFILE_PAGE_SIZE]:
+            status = "作成済み" if shared else "未作成"
+            if user_id in summary.conflicts:
+                status = "内容の相違"
+            elif user_id in summary.invalid:
+                status = "入力値の要確認"
+            rows.append(f"""
+              <tr><td><a href="/migration/profiles/detail?user={user_id}">{user_id}</a></td>
+                <td>{escape(str(name or "—"))}</td><td>{status}</td><td>{count}</td></tr>
+            """)
+        results = "".join(rows) or '<tr><td colspan="4">該当するプロフィールがありません。</td></tr>'
+        filters = {"q": query, "pending": int(pending)}
+        links = []
+        if after:
+            links.append(f'<a href="/migration/profiles?{escape(urlencode(filters))}">先頭へ</a>')
+        if len(accounts) > PROFILE_PAGE_SIZE:
+            next_query = urlencode({**filters, "after": accounts[PROFILE_PAGE_SIZE - 1][0]})
+            links.append(f'<a href="/migration/profiles?{escape(next_query)}">次へ</a>')
+        checked = " checked" if pending else ""
+        notice = ""
+        count_text = request.query.get("created", "")
+        if count_text.isascii() and count_text.isdecimal() and len(count_text) <= 12:
+            notice = f'<p class="notice" role="status">共通プロフィールを {int(count_text)} 件作成しました。</p>'
+        button_state = "" if summary.ready else " disabled"
+        return page(f'''
+            <div class="intro"><a href="/migration">移行に戻る</a><h1>プロフィール照会・名寄せ</h1></div>
+            {notice}
+            <section class="card migration-sources"><h2>保存済みプロフィール</h2>
+              <form action="/migration/profiles" method="get" class="profile-search">
+                <label>Discord ユーザー ID、表示名、X ID
+                  <input name="q" value="{escape(query)}" maxlength="80">
+                </label>
+                <label class="choice"><input type="checkbox" name="pending" value="1"{checked}>
+                  共通プロフィール未作成のみ
+                </label>
+                <button>検索</button>
+              </form>
+              <div class="table-scroll"><table>
+                <thead><tr><th scope="col">Discord ユーザー ID</th><th scope="col">表示名</th>
+                  <th scope="col">共通プロフィール</th><th scope="col">元の登録件数</th></tr></thead>
+                <tbody>{results}</tbody>
+              </table></div>
+              <nav class="profile-pages" aria-label="プロフィールのページ">{" ".join(links)}</nav>
+            </section>
+            <section class="card"><h2>共通プロフィールを初回作成</h2>
+              <p>検索条件にかかわらず全登録を確認し、Discord ユーザー ID が同じ登録を比較します。</p>
+              <p>作成対象 {summary.ready} 件 ／ 内容の相違 {len(summary.conflicts)} 件 ／ 入力値の要確認 {len(summary.invalid)} 件</p>
+              <p>内容が異なる場合は、ユーザー ID を開いて採用する登録を確認してください。</p>
+              <form action="/migration/profiles/merge" method="post">
+                {csrf_field(session)}
+                <input type="hidden" name="revision" value="{summary.revision}">
+                {profile_publish_confirmation()}
+                <button{button_state}>対象の {summary.ready} 件を一括作成</button>
+              </form>
+            </section>
+        ''', session)
+
+    async def operator_profile_detail(self, request: web.Request) -> web.Response:
+        session = self.profile_operator(self.session(request))
+        user_id = snowflake(request.query.get("user"))
+        shared = await self.db.get_shared_profile(user_id)
+        sources = await self.db.profiles_to_migrate(user_id)
+        if shared is None and not sources:
+            raise web.HTTPNotFound(text="プロフィールが見つかりません。")
+        can_choose = shared is None and any(can_create_from_profile(source) for source in sources)
+        rows = []
+        if shared:
+            rows.append(profile_detail_row(shared, "共通プロフィール", ""))
+        for source in sources:
+            guild = self.bot.get_guild(source.guild_id) if source.guild_id else None
+            origin = f"サーバー {source.guild_id}" if source.guild_id else "サーバー ID のない旧登録"
+            if guild:
+                origin = f"{guild.name}（{origin}）"
+            choice = ""
+            if can_choose and can_create_from_profile(source):
+                choice = f'''
+                    <label class="choice"><input type="radio" name="source" value="{source.guild_id}" required>
+                      この登録を使う</label>
+                '''
+            elif shared is None:
+                choice = "入力値の要確認"
+            rows.append(profile_detail_row(source, origin, choice))
+        table = f'''
+            <div class="table-scroll"><table>
+              <thead><tr><th scope="col">保存先</th><th scope="col">表示名</th>
+                <th scope="col">誕生日</th><th scope="col">活動開始日</th>
+                <th scope="col">X ID</th><th scope="col">採用する登録</th></tr></thead>
+              <tbody>{"".join(rows)}</tbody>
+            </table></div>
+        '''
+        if can_choose:
+            table = f'''
+                <form method="post" action="/migration/profiles/create">
+                  {csrf_field(session)}
+                  <input type="hidden" name="user" value="{user_id}">
+                  <input type="hidden" name="revision" value="{profile_source_revision(sources)}">
+                  {table}{profile_publish_confirmation()}
+                  <button>選んだ内容で共通プロフィールを作成</button>
+                </form>
+            '''
+        elif shared:
+            table += "<p>共通プロフィールは作成済みです。登録した本人が Web GUI で編集できます。</p>"
+        return page(f'''
+            <div class="intro"><a href="/migration/profiles">プロフィール一覧に戻る</a></div>
+            <section class="card"><h1>プロフィールの詳細</h1>
+              <p>Discord ユーザー ID {user_id}</p>{table}
+            </section>
+        ''', session)
+
+    async def operator_profile_merge(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        self.profile_operator(session)
+        revision = confirmed_profile_revision(form)
+        created = await self.db.apply_profile_merge(revision)
+        if created is None:
+            raise web.HTTPConflict(text="登録内容が変更されました。一覧からもう一度確認してください。")
+        log.info("Profile merge applied operator=%s created=%s", session.user_id, created)
+        return web.HTTPSeeOther(f"/migration/profiles?created={created}")
+
+    async def operator_profile_create(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        self.profile_operator(session)
+        revision = confirmed_profile_revision(form)
+        user_id = snowflake(form.get("user"))
+        source = form.get("source")
+        guild_id = 0 if source == "0" else snowflake(source)
+        if not await self.db.apply_profile_source(user_id, guild_id, revision):
+            raise web.HTTPConflict(text="共通プロフィールが作成済みか、参照元が変更されました。詳細を確認してください。")
+        log.info("Profile created from source operator=%s user=%s guild=%s", session.user_id, user_id, guild_id)
+        return web.HTTPSeeOther("/migration/profiles?created=1")
+
+
+def confirmed_profile_revision(form) -> str:
+    if form.get("confirm") != "1":
+        raise web.HTTPBadRequest(text="通知への反映を確認してください。")
+    revision = form_text(form, "revision")
+    if len(revision) != 64 or any(character not in "0123456789abcdef" for character in revision):
+        raise web.HTTPBadRequest(text="内容を開き直してから作成してください。")
+    return revision
+
+
+def profile_publish_confirmation() -> str:
+    return """
+      <label class="choice"><input type="checkbox" name="confirm" value="1" required>
+        作成したプロフィールが、本人と Bot が所属する通知設定済みのサーバーで使われることを確認しました。
+      </label>
+    """
+
+
+def profile_detail_row(profile: UserProfile, origin: str, choice: str) -> str:
+    birthday = profile_date(profile.birth_month, profile.birth_day)
+    anniversary = profile_date(profile.start_year, profile.start_month, profile.start_day)
+    fields = (origin, profile.name, birthday, anniversary, profile.twitter_id)
+    return "<tr>" + "".join(f"<td>{escape(str(value or '—'))}</td>" for value in fields) + f"<td>{choice}</td></tr>"
+
+
+def profile_date(*parts: int | None) -> str:
+    if all(part is None for part in parts):
+        return "—"
+    return "/".join(str(part).zfill(2) if part is not None else "?" for part in parts)
 
 
 def restore_too_large(size: int) -> web.HTTPRequestEntityTooLarge:

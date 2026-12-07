@@ -16,7 +16,7 @@ from multidict import MultiDict, MultiDictProxy
 
 from cogs.anniversary_cog import AnniversaryCog
 from dashboard import LOGIN_COOKIE, Dashboard, Settings, response_headers, token_digest
-from db.database import Database, UserProfile
+from db.database import Database, UserProfile, profile_source_revision
 from db.restore import RestoreStore
 from scripts.restore_backup import restore_backup
 
@@ -314,3 +314,72 @@ async def test_old_database_preserves_profiles_for_opt_in(tmp_path):
     assert [(profile.guild_id, profile.name) for profile in candidates] == [(0, "Legacy")]
     assert await db.get_shared_profile(42) is None
     assert await db.notification_profiles(None, 4, 15) == []
+    assert (await db.preview_profile_merge()).ready == 2
+
+
+async def test_profile_lookup_is_operator_only_and_searchable(dashboard):
+    client, app, guilds, _ = dashboard
+    session, _ = await authorize(client, app)
+    guilds[1].owner_id = session.user_id
+    await app.db.upsert_profiles([
+        UserProfile(1, 50, "<Alice>", "@example", 4, 15, 2020, 4, 1),
+        UserProfile(2, 51, "Bob", None, 8, 29, None, None, None),
+    ])
+    await app.db.save_shared_profile(UserProfile(0, 50, "<Alice>", "@example", 4, 15, 2020, 4, 1))
+    path = "/migration/profiles"
+    assert (await client.request("GET", path)).status == 403
+    assert (await client.request("GET", f"{path}/detail", params={"user": "50"})).status == 403
+    assert (await client.request("POST", f"{path}/merge", data={"csrf": session.csrf})).status == 403
+    app.settings = replace(app.settings, operator_ids=frozenset({session.user_id}))
+
+    result = await client.request("GET", path, params={"q": "EXAMPLE"})
+    assert "&lt;Alice&gt;" in result.text and "<Alice>" not in result.text
+    assert "Bob" not in result.text
+    pending = await client.request("GET", path, params={"pending": "1"})
+    assert "Bob" in pending.text and "&lt;Alice&gt;" not in pending.text
+    detail = await client.request("GET", f"{path}/detail", params={"user": "50"})
+    assert "04/15" in detail.text and "2020/04/01" in detail.text and "@example" in detail.text
+    assert "guild 1" in detail.text and "作成済み" in detail.text
+    assert f'action="{path}/create"' not in detail.text
+
+
+async def test_operator_merge_groups_by_discord_id_and_preserves_conflicts(dashboard):
+    client, app, _, _ = dashboard
+    session, _ = await authorize(client, app)
+    app.settings = replace(app.settings, operator_ids=frozenset({session.user_id}))
+    first = UserProfile(1, 50, "Same", None, 4, 15, None, None, None)
+    await app.db.upsert_profiles([
+        first, replace(first, guild_id=2), replace(first, user_id=51),
+        replace(first, user_id=52), replace(first, user_id=52, guild_id=2, birth_day=16),
+        replace(first, user_id=53), replace(first, user_id=54, birth_day=99),
+    ])
+    existing = replace(first, guild_id=0, user_id=53, name="Already saved")
+    await app.db.save_shared_profile(existing)
+    summary = await app.db.preview_profile_merge()
+    assert summary.ready == 2 and summary.conflicts == {52} and summary.invalid == {54}
+    path = "/migration/profiles"
+    form = {"csrf": session.csrf, "revision": summary.revision, "confirm": "1"}
+    assert (await client.request("POST", f"{path}/merge", data={**form, "confirm": "0"})).status == 400
+    await app.db.upsert_profile(replace(first, user_id=51, birth_day=17))
+    assert (await client.request("POST", f"{path}/merge", data=form)).status == 409
+    assert await app.db.get_shared_profile(50) is None
+
+    form["revision"] = (await app.db.preview_profile_merge()).revision
+    applied = await client.request("POST", f"{path}/merge", data=form)
+    assert applied.headers["Location"].endswith("created=2")
+    assert (await app.db.get_shared_profile(50)).birth_day == 15
+    assert (await app.db.get_shared_profile(51)).birth_day == 17
+    assert (await app.db.get_shared_profile(53)).name == "Already saved"
+    assert await app.db.get_shared_profile(52) is None
+    assert await app.db.get_shared_profile(54) is None
+    assert len(await app.db.profiles_to_migrate(50)) == 2
+    assert (await client.request("POST", f"{path}/merge", data=form)).status == 409
+
+    detail = await client.request("GET", f"{path}/detail", params={"user": "52"})
+    assert "04/15" in detail.text and "04/16" in detail.text
+    revision = profile_source_revision(await app.db.profiles_to_migrate(52))
+    choice = {"csrf": session.csrf, "revision": revision, "confirm": "1", "user": "52", "source": "2"}
+    assert (await client.request("POST", f"{path}/create", data=choice)).status == 303
+    assert (await app.db.get_shared_profile(52)).birth_day == 16
+    assert (await app.db.get_profile(1, 52)).birth_day == 15
+    assert (await client.request("POST", f"{path}/create", data={**choice, "source": "1"})).status == 409

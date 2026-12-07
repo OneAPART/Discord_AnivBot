@@ -50,7 +50,7 @@ p, small { color: var(--muted); }
 .narrow, .sign-in { max-width: 36rem; }
 .sign-in { margin: clamp(1.5rem, 6vh, 5rem) auto; }
 label { display: block; font-weight: 600; margin-top: .85rem; }
-input:not([type="checkbox"], [type="hidden"]), select {
+input:not([type="checkbox"], [type="hidden"], [type="radio"]), select {
   display: block;
   width: 100%;
   margin-top: .35rem;
@@ -61,7 +61,7 @@ input:not([type="checkbox"], [type="hidden"]), select {
   color: inherit;
   font: inherit;
 }
-input[type="checkbox"] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
+input[type="checkbox"], input[type="radio"] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
 button {
   color: white;
   background: var(--accent);
@@ -73,6 +73,7 @@ button {
   cursor: pointer;
 }
 button:hover { background: #332986; }
+button:disabled { opacity: .55; cursor: default; }
 .card button { margin-top: 1.2rem; }
 .quiet { background: transparent; border-color: #9ca7c7; white-space: nowrap; }
 .quiet:hover { background: #343f63; }
@@ -92,6 +93,14 @@ button:hover { background: #332986; }
 .choice small { display: block; font-weight: 400; }
 .hint { margin: .9rem 0 0; font-size: .88rem; }
 .notice { padding: .7rem 1rem; border-radius: 8px; color: #174b3c; background: #dff4ec; }
+.profile-search { margin-bottom: 1rem; }
+.table-scroll { overflow-x: auto; }
+.table-scroll table { width: 100%; border-collapse: collapse; }
+.table-scroll th, .table-scroll td { padding: .65rem .75rem; text-align: left; border-bottom: 1px solid var(--border); }
+.table-scroll th { background: #f3f5fa; }
+.table-scroll td:first-child { white-space: nowrap; }
+.table-scroll td .choice { min-width: 8.5rem; }
+.profile-pages a { display: inline-block; margin: .75rem 1.25rem 0 0; }
 
 @media (max-width: 680px) {
   .profile-grid { grid-template-columns: minmax(0, 1fr); }

@@ -5,9 +5,14 @@
 """
 from __future__ import annotations
 
-import aiosqlite
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Optional
+
+import aiosqlite
+
+from utils.validators import normalize_twitter, parse_md, parse_ymd
 
 
 SCHEMA = """
@@ -72,6 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_shared_start ON shared_profiles(start_month, star
 """
 
 SHARED_PROFILE_COLUMNS = "0 AS guild_id, 1 AS require_membership, shared_profiles.*"
+PROFILE_FIELDS = "user_id, name, twitter_id, birth_month, birth_day, start_year, start_month, start_day"
 
 
 @dataclass
@@ -94,6 +100,67 @@ class CommandPermission:
     command_name: str
     mode: str
     role_ids: list[int]
+
+
+@dataclass(frozen=True)
+class ProfileMerge:
+    ready: int
+    conflicts: frozenset[int]
+    invalid: frozenset[int]
+    revision: str
+
+
+def _profile_values(profile: UserProfile) -> tuple:
+    return (
+        profile.user_id, profile.name, profile.twitter_id, profile.birth_month,
+        profile.birth_day, profile.start_year, profile.start_month, profile.start_day,
+    )
+
+
+def profile_source_revision(profiles: list[UserProfile]) -> str:
+    values = [(profile.guild_id, *_profile_values(profile)) for profile in profiles]
+    return hashlib.sha256(json.dumps(values, ensure_ascii=True, default=repr).encode()).hexdigest()
+
+
+def can_create_from_profile(profile: UserProfile) -> bool:
+    try:
+        if (
+            not 0 < profile.user_id <= 2**63 - 1
+            or not 1 <= len(profile.name) <= 64
+            or not profile.name.strip()
+        ):
+            return False
+        normalize_twitter(profile.twitter_id)
+        if (profile.birth_month, profile.birth_day) != (None, None):
+            parse_md(f"{profile.birth_month:02d}/{profile.birth_day:02d}")
+        if (profile.start_year, profile.start_month, profile.start_day) != (None, None, None):
+            parse_ymd(f"{profile.start_year:04d}/{profile.start_month:02d}/{profile.start_day:02d}")
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+async def _profile_sources(db: aiosqlite.Connection) -> str:
+    current = f"SELECT guild_id, require_membership, {PROFILE_FIELDS} FROM user_profiles"
+    async with db.execute("PRAGMA table_info(_legacy_user_profiles)") as cur:
+        columns = {row[1] for row in await cur.fetchall()}
+    if set(PROFILE_FIELDS.split(", ")) <= columns:
+        current += f" UNION ALL SELECT 0, 1, {PROFILE_FIELDS} FROM _legacy_user_profiles"
+    return current
+
+
+async def _fetch_profile_sources(db: aiosqlite.Connection, user_id: int) -> list[UserProfile]:
+    sources = await _profile_sources(db)
+    async with db.execute(
+        f"SELECT * FROM ({sources}) WHERE user_id = ? ORDER BY guild_id", (user_id,),
+    ) as cur:
+        return [_row_to_profile(row) for row in await cur.fetchall()]
+
+
+INSERT_SHARED_PROFILE = f"""
+    INSERT INTO shared_profiles ({PROFILE_FIELDS})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id)
+"""
 
 
 def _row_to_profile(r) -> UserProfile:
@@ -246,11 +313,7 @@ class Database:
         """
         async with aiosqlite.connect(self.path) as db:
             async with db.execute(
-                f"""INSERT INTO shared_profiles
-                    (user_id, name, twitter_id, birth_month, birth_day, start_year, start_month, start_day)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) {conflict}""",
-                (profile.user_id, profile.name, profile.twitter_id, profile.birth_month,
-                 profile.birth_day, profile.start_year, profile.start_month, profile.start_day),
+                f"{INSERT_SHARED_PROFILE} {conflict}", _profile_values(profile),
             ) as cur:
                 changed = cur.rowcount > 0
             await db.commit()
@@ -259,23 +322,88 @@ class Database:
     async def profiles_to_migrate(self, user_id: int) -> list[UserProfile]:
         async with aiosqlite.connect(self.path) as db:
             db.row_factory = aiosqlite.Row
+            return await _fetch_profile_sources(db, user_id)
+
+    async def list_profile_accounts(
+        self, query: str, after: int, limit: int, *, pending_only: bool = False,
+    ) -> list[tuple[int, str, bool, int]]:
+        async with aiosqlite.connect(self.path) as db:
+            sources = await _profile_sources(db)
             async with db.execute(
-                "SELECT * FROM user_profiles WHERE user_id = ? ORDER BY guild_id", (user_id,)
+                f"""WITH rows AS (
+                        SELECT user_id, name, twitter_id, 0 AS shared FROM ({sources})
+                        UNION ALL SELECT user_id, name, twitter_id, 1 FROM shared_profiles
+                    )
+                    SELECT user_id, COALESCE(MAX(CASE WHEN shared = 1 THEN name END), MIN(name)),
+                           MAX(shared), SUM(1 - shared)
+                    FROM rows WHERE user_id > ? GROUP BY user_id
+                    HAVING (? = '' OR CAST(user_id AS TEXT) = ?
+                            OR MAX(INSTR(LOWER(name), LOWER(?))) > 0
+                            OR MAX(INSTR(LOWER(COALESCE(twitter_id, '')), LOWER(?))) > 0)
+                       AND (? = 0 OR MAX(shared) = 0)
+                    ORDER BY user_id LIMIT ?""",
+                (after, query, query, query, query, pending_only, limit),
             ) as cur:
-                rows = await cur.fetchall()
-            async with db.execute("PRAGMA table_info(_legacy_user_profiles)") as cur:
-                legacy_columns = {row["name"] for row in await cur.fetchall()}
-            required = {
-                "user_id", "name", "twitter_id", "birth_month", "birth_day",
-                "start_year", "start_month", "start_day",
-            }
-            if required <= legacy_columns:
-                async with db.execute(
-                    "SELECT 0 AS guild_id, 1 AS require_membership, _legacy_user_profiles.* "
-                    "FROM _legacy_user_profiles WHERE user_id = ?", (user_id,)
-                ) as cur:
-                    rows.extend(await cur.fetchall())
-        return [_row_to_profile(row) for row in rows]
+                return [(uid, name, bool(shared), count) for uid, name, shared, count in await cur.fetchall()]
+
+    async def preview_profile_merge(self) -> ProfileMerge:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            summary, _ = await self._profile_merge_candidates(db)
+            return summary
+
+    async def apply_profile_merge(self, revision: str) -> int | None:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            summary, eligible = await self._profile_merge_candidates(db)
+            if summary.revision != revision:
+                return None
+            async with db.executemany(f"{INSERT_SHARED_PROFILE} DO NOTHING", map(_profile_values, eligible)) as cur:
+                created = cur.rowcount
+            await db.commit()
+            return created
+
+    async def apply_profile_source(self, user_id: int, guild_id: int, revision: str) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            candidates = await _fetch_profile_sources(db, user_id)
+            if profile_source_revision(candidates) != revision:
+                return False
+            source = next((candidate for candidate in candidates if candidate.guild_id == guild_id), None)
+            if source is None or not can_create_from_profile(source):
+                return False
+            async with db.execute(f"{INSERT_SHARED_PROFILE} DO NOTHING", _profile_values(source)) as cur:
+                created = cur.rowcount == 1
+            await db.commit()
+            return created
+
+    @staticmethod
+    async def _profile_merge_candidates(db: aiosqlite.Connection) -> tuple[ProfileMerge, list[UserProfile]]:
+        sources = await _profile_sources(db)
+        async with db.execute(
+            f"""SELECT * FROM ({sources}) AS candidate
+                WHERE NOT EXISTS (SELECT 1 FROM shared_profiles WHERE user_id = candidate.user_id)
+                ORDER BY candidate.user_id, candidate.guild_id""",
+        ) as cur:
+            profiles = [_row_to_profile(row) for row in await cur.fetchall()]
+        groups: dict[int, list[UserProfile]] = {}
+        for profile in profiles:
+            groups.setdefault(profile.user_id, []).append(profile)
+        eligible = []
+        conflicts: set[int] = set()
+        invalid: set[int] = set()
+        for user_id, group in groups.items():
+            if len({_profile_values(profile) for profile in group}) > 1:
+                conflicts.add(user_id)
+            elif can_create_from_profile(group[0]):
+                eligible.append(group[0])
+            else:
+                invalid.add(user_id)
+        return ProfileMerge(
+            len(eligible), frozenset(conflicts), frozenset(invalid), profile_source_revision(profiles),
+        ), eligible
 
     async def notification_profiles(
         self, guild_id: int | None, month: int, day: int
