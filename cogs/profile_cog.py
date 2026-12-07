@@ -48,6 +48,11 @@ class ProfileCog(commands.Cog):
                 ":x: Bot のプロフィールは登録できません。", ephemeral=True
             )
             return
+        if await self.db.get_shared_profile(target.id):
+            await interaction.response.send_message(
+                "共通プロフィールは、登録した本人が Web GUI から編集できます。", ephemeral=True
+            )
+            return
         existing = await self.db.get_profile(interaction.guild.id, target.id)
         await interaction.response.send_modal(
             ProfileModal(
@@ -75,6 +80,12 @@ class ProfileCog(commands.Cog):
         assert interaction.guild is not None
         target = user or interaction.user
         check_profile_target(interaction, target.id)
+        if await self.db.get_shared_profile(target.id):
+            await interaction.response.send_message(
+                "共通プロフィールの通知を止めるには、本人が Web GUI で誕生日と活動開始日を空欄にしてください。",
+                ephemeral=True,
+            )
+            return
         deleted = await self.db.delete_profile(interaction.guild.id, target.id)
         if deleted:
             if target.id == interaction.user.id:
@@ -103,7 +114,14 @@ class ProfileCog(commands.Cog):
     ):
         assert interaction.guild is not None
         target = user or interaction.user
-        profile = await self.db.get_profile(interaction.guild.id, target.id)
+        profile = None
+        if (
+            (target.id == interaction.user.id or interaction.guild.get_member(target.id))
+            and await self.db.get_channel(interaction.guild.id) is not None
+        ):
+            profile = await self.db.get_shared_profile(target.id)
+        if profile is None:
+            profile = await self.db.get_profile(interaction.guild.id, target.id)
         if profile is None:
             await interaction.response.send_message(
                 f"{target.display_name} さんはこのサーバーでまだプロフィール未登録です。",
@@ -164,7 +182,10 @@ class ProfileCog(commands.Cog):
         assert guild is not None
 
         member_ids = [m.id for m in guild.members if not m.bot]
-        profiles = await self.db.list_profiles(guild.id, user_ids=member_ids)
+        if await self.db.get_channel(guild.id) is not None:
+            profiles = await self.db.list_member_profiles(guild.id, member_ids)
+        else:
+            profiles = await self.db.list_profiles(guild.id, user_ids=member_ids)
 
         if not profiles:
             await interaction.response.send_message(

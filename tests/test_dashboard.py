@@ -1,0 +1,252 @@
+from dataclasses import replace
+from datetime import date
+from http.cookies import SimpleCookie
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import discord
+import aiosqlite
+import pytest
+from aiohttp.test_utils import make_mocked_request
+from multidict import MultiDict, MultiDictProxy
+
+from cogs.anniversary_cog import AnniversaryCog
+from dashboard import LOGIN_COOKIE, Dashboard, Settings, response_headers, token_digest
+from db.database import Database, UserProfile
+from scripts.restore_backup import restore_backup
+
+
+def discord_response(payload):
+    response = MagicMock()
+    response.__aenter__.return_value = SimpleNamespace(
+        json=AsyncMock(return_value=payload), raise_for_status=MagicMock(),
+    )
+    return response
+
+
+class DashboardClient:
+    """Dispatch through aiohttp's router and middleware using in-memory requests."""
+
+    def __init__(self, app):
+        self.app = app
+        self.cookies = SimpleCookie()
+
+    async def request(self, method, path, *, data=None, params=None, headers=None):
+        if params:
+            path = f"{path}?{urlencode(params)}"
+        cookie = self.cookies.output(header="", sep=";").strip()
+        request = make_mocked_request(
+            method, path, headers={"Cookie": cookie, **(headers or {})}, app=self.app,
+        )
+        if data is not None:
+            request._post = MultiDictProxy(MultiDict(data))
+        route = await self.app.router.resolve(request)
+        response = await response_headers(request, route.handler)
+        for name, morsel in response.cookies.items():
+            if morsel["max-age"] == "0":
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = morsel.value
+        return response
+
+
+@pytest.fixture
+async def dashboard(tmp_path):
+    db = Database(str(tmp_path / "dashboard.db"))
+    await db.init()
+    me = object()
+    member = SimpleNamespace(id=42, roles=[], guild_permissions=discord.Permissions.none())
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = 100
+    channel.name = "general"
+    channel.permissions_for.return_value = discord.Permissions(
+        view_channel=True, send_messages=True, embed_links=True
+    )
+    guilds = {
+        guild_id: SimpleNamespace(
+            id=guild_id, name=f"guild {guild_id}", owner_id=90 + guild_id, unavailable=False,
+            get_member=lambda _id: member, fetch_member=AsyncMock(return_value=member),
+            text_channels=[channel], me=me, get_channel={100: channel}.get,
+        )
+        for guild_id in (1, 2, 3)
+    }
+    guilds[3].get_member = lambda _id: None
+    bot = SimpleNamespace(is_ready=lambda: True, get_guild=guilds.get, guilds=list(guilds.values()))
+    http = MagicMock()
+    http.post.return_value = discord_response({"access_token": "test-token"})
+    http.get.side_effect = [
+        discord_response({"id": "42", "username": "<alice>"}),
+        discord_response([{"id": "1"}, {"id": "2"}, {"id": "4"}]),
+    ]
+    settings = Settings("client", "secret", "http://127.0.0.1:8080", "127.0.0.1", 8080)
+    app = Dashboard(bot, db, settings, http)
+    return DashboardClient(app.app()), app, guilds, member
+
+
+async def authorize(client, dashboard, user_id=42):
+    response = await client.request("GET", "/login")
+    assert response.status == 303
+    query = parse_qs(urlsplit(response.headers["Location"]).query)
+    assert query["scope"] == ["identify guilds"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert response.cookies[LOGIN_COOKIE]["httponly"]
+    callback_query = {"state": query["state"][0], "code": "test-code"}
+    callback = await client.request("GET", "/oauth/callback", params=callback_query)
+    assert callback.status == 303
+    return next(session for _, session in dashboard.sessions.values() if session.user_id == user_id), callback_query
+
+
+async def test_login_and_save_one_profile_for_all_guilds(dashboard):
+    client, app, _, _ = dashboard
+    session, callback_query = await authorize(client, app)
+    replay = await client.request("GET", "/oauth/callback", params=callback_query)
+    assert replay.status == 400
+
+    page = await client.request("GET", "/")
+    html = page.text
+    assert "&lt;alice&gt;" in html
+    assert "guild 1" in html and "guild 2" in html
+    assert "guild 3" not in html
+    data = MultiDict([
+        ("csrf", session.csrf), ("name", "Alice"), ("birthday", "02/29"),
+        ("create", "1"),
+    ])
+    response = await client.request("POST", "/profiles", data=data)
+    assert response.status == 303
+    profile = await app.db.get_shared_profile(42)
+    assert (profile.name, profile.birth_month, profile.birth_day) == ("Alice", 2, 29)
+    assert profile.require_membership
+    assert await app.db.profiles_to_migrate(42) == []
+    assert (await client.request("POST", "/profiles", data=data)).status == 409
+
+
+async def test_invalid_csrf_does_not_write_profile(dashboard):
+    client, app, _, _ = dashboard
+    await authorize(client, app)
+    response = await client.request("POST", "/profiles", data={"csrf": "invalid", "name": "Alice"})
+    assert response.status == 403
+    assert await app.db.get_shared_profile(42) is None
+
+
+async def test_channel_write_requires_manage_guild(dashboard):
+    client, app, _, member = dashboard
+    session, _ = await authorize(client, app)
+    data = {"csrf": session.csrf, "guild": "1", "channel": "100"}
+    assert (await client.request("POST", "/channels", data=data)).status == 403
+    member.guild_permissions = discord.Permissions(manage_guild=True)
+    assert (await client.request("POST", "/channels", data=data)).status == 303
+    assert await app.db.get_channel(1) == 100
+
+
+async def test_web_profile_requires_membership_even_when_absent_notifications_enabled(dashboard):
+    _, app, _, _ = dashboard
+    await app.db.set_channel(1, 100)
+    await app.db.set_notify_absent(1, True)
+    await app.db.upsert_profiles([
+        UserProfile(1, 42, "Web", None, 4, 15, None, None, None, require_membership=True),
+        UserProfile(1, 43, "Discord", None, 4, 15, None, None, None),
+    ])
+    await app.db.upsert_profile(UserProfile(1, 42, "Edited via Discord", None, 4, 15, None, None, None))
+    guild = SimpleNamespace(members=[], unavailable=False, get_member=lambda _id: None)
+    channel = MagicMock(spec=discord.TextChannel)
+    cog = AnniversaryCog.__new__(AnniversaryCog)
+    cog.bot = SimpleNamespace(get_channel=lambda _id: channel, get_guild=lambda _id: guild)
+    cog.db = app.db
+    cog._safe_send = AsyncMock()
+    await cog.run_for_date(date(2026, 4, 15))
+    cog._safe_send.assert_awaited_once()
+    assert "<@43>" in cog._safe_send.await_args.args[1]
+
+
+async def test_migration_previews_only_own_data_and_keeps_legacy_values(dashboard):
+    client, app, _, _ = dashboard
+    await app.db.upsert_profiles([
+        UserProfile(1, 42, "First", None, 4, 15, None, None, None),
+        UserProfile(2, 42, "Second", None, 5, 16, None, None, None),
+        UserProfile(3, 43, "Another user's profile", None, 7, 10, None, None, None),
+    ])
+    session, _ = await authorize(client, app)
+    preview = await client.request("GET", "/", params={"import": "2"})
+    assert 'value="Second"' in preview.text and "04/15" in preview.text
+    assert "Another user" not in preview.text
+    assert (await client.request("GET", "/", params={"import": "3"})).status == 404
+    assert await app.db.get_shared_profile(42) is None
+    form = {"csrf": session.csrf, "name": "Second", "birthday": "05/16", "create": "1"}
+    assert (await client.request("POST", "/profiles", data=form)).status == 303
+    assert (await app.db.get_profile(1, 42)).name == "First"
+    assert (await app.db.get_shared_profile(42)).name == "Second"
+    assert await app.db.notification_profiles(1, 4, 15) == []
+
+
+async def test_transfer_needs_both_owners_and_can_be_used_once(dashboard):
+    from time import time
+
+    client, app, guilds, _ = dashboard
+    await app.db.set_channel(1, 100)
+    await app.db.set_channel(2, 200)
+    await app.db.set_avatar_source(1, "discord")
+    source_session, _ = await authorize(client, app)
+    source = {"csrf": source_session.csrf, "source": "1", "target": "2"}
+    assert (await client.request("POST", "/migration/offer", data=source)).status == 403
+    guilds[1].owner_id = source_session.user_id
+    assert (await client.request("POST", "/migration/offer", data=source)).status == 200
+    now = int(time())
+    await app.db.offer_settings_transfer(token_digest("code"), 1, 2, now + 60, now)
+    target = {"csrf": source_session.csrf, "target": "2", "token": "code"}
+    assert (await client.request("POST", "/migration/preview", data=target)).status == 403
+    app.http.get.side_effect = [
+        discord_response({"id": "92", "username": "destination owner"}),
+        discord_response([{"id": "2"}]),
+    ]
+    target_client = DashboardClient(app.app())
+    guilds[2].fetch_member.return_value = SimpleNamespace(id=92)
+    target_session, _ = await authorize(target_client, app, user_id=92)
+    target["csrf"] = target_session.csrf
+    assert (await target_client.request("POST", "/migration/preview", data=target)).status == 200
+    assert (await target_client.request("POST", "/migration/accept", data=target)).status == 303
+    assert await app.db.get_avatar_source(2) == "discord"
+    assert await app.db.get_channel(2) == 200
+    assert (await target_client.request("POST", "/migration/accept", data=target)).status == 409
+
+
+async def test_operator_backup_restores_to_new_database(dashboard, tmp_path):
+    client, app, _, _ = dashboard
+    session, _ = await authorize(client, app)
+    form = {"csrf": session.csrf}
+    assert (await client.request("POST", "/migration/backup", data=form)).status == 403
+    app.settings = replace(app.settings, operator_ids=frozenset({session.user_id}))
+    await app.db.set_channel(1, 100)
+    await app.db.save_shared_profile(UserProfile(0, 42, "Alice", None, 5, 16, None, None, None))
+    response = await client.request("POST", "/migration/backup", data=form)
+    assert response.status == 200
+    backup = tmp_path / "backup.db"
+    backup.write_bytes(response.body)
+    destination = tmp_path / "restored.db"
+    restore_backup(backup, destination)
+    restored = Database(str(destination))
+    assert await restored.get_channel(1) == 100
+    assert (await restored.get_shared_profile(42)).name == "Alice"
+    with pytest.raises(FileExistsError):
+        restore_backup(backup, destination)
+
+
+async def test_old_database_preserves_profiles_for_opt_in(tmp_path):
+    path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(path) as old:
+        await old.executescript("""
+            CREATE TABLE user_profiles (
+                user_id INTEGER PRIMARY KEY, name TEXT, twitter_id TEXT,
+                birth_month INTEGER, birth_day INTEGER, start_year INTEGER,
+                start_month INTEGER, start_day INTEGER
+            );
+            INSERT INTO user_profiles VALUES (42, 'Legacy', NULL, 4, 15, NULL, NULL, NULL);
+            INSERT INTO user_profiles VALUES (43, 'Other', NULL, 4, 15, NULL, NULL, NULL);
+        """)
+    db = Database(str(path))
+    await db.init()
+    await db.init()
+    candidates = await db.profiles_to_migrate(42)
+    assert [(profile.guild_id, profile.name) for profile in candidates] == [(0, "Legacy")]
+    assert await db.get_shared_profile(42) is None
+    assert await db.notification_profiles(None, 4, 15) == []

@@ -28,7 +28,7 @@ def _profile(guild_id, user_id, **kw):
 
 def _make_cog(db):
     cog = AnniversaryCog.__new__(AnniversaryCog)
-    cog.bot = SimpleNamespace()
+    cog.bot = SimpleNamespace(get_guild=lambda _id: None)
     cog.db = db
     cog._send_to_channel = AsyncMock()
     return cog
@@ -91,3 +91,25 @@ async def test_anniversary_year_calc(db):
     assert result["anniversaries"] == 1
     args = cog._send_to_channel.await_args.args
     assert args[2] == 2026  # current_year
+
+
+async def test_shared_dates_follow_membership_and_replace_legacy_dates(db):
+    await db.set_channel(1, 100)
+    await db.set_channel(2, 200)
+    await db.set_channel(3, 300)
+    await db.set_notify_absent(3, True)
+    await db.upsert_profile(_profile(1, 42, birth_month=6, birth_day=1))
+    await db.save_shared_profile(_profile(0, 42, require_membership=True))
+    guilds = {
+        guild_id: SimpleNamespace(unavailable=False, members=[SimpleNamespace(id=42)])
+        for guild_id in (1, 2)
+    }
+    guilds[3] = SimpleNamespace(unavailable=False, members=[])
+    cog = _make_cog(db)
+    cog.bot.get_guild = guilds.get
+    result = await cog.run_for_date(date(2026, 4, 15))
+    assert result == {"birthdays": 2, "anniversaries": 2, "channels": 2}
+    assert {call.args[0] for call in cog._send_to_channel.await_args_list} == {1, 2}
+    assert await cog.targets_for_date(1, date(2026, 6, 1)) == ([], [])
+    guilds[2].members.clear()
+    assert (await cog.run_for_date(date(2026, 4, 15)))["channels"] == 1

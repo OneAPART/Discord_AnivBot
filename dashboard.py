@@ -1,0 +1,620 @@
+"""Discord ログインと記念日通知設定のダッシュボード。"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import secrets
+import tempfile
+from asyncio import TimeoutError, to_thread
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from html import escape
+from pathlib import Path
+from time import monotonic, time
+from urllib.parse import urlencode, urlsplit
+
+import aiosqlite
+import discord
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from discord.ext import commands
+
+from db.database import Database, UserProfile
+from utils.validators import normalize_twitter, parse_md_optional, parse_ymd_optional
+
+
+DISCORD_API = "https://discord.com/api/v10"
+LOGIN_COOKIE = "anniversary_login"
+SESSION_COOKIE = "anniversary_session"
+SESSION_SECONDS = 8 * 60 * 60
+LOGIN_SECONDS = 10 * 60
+CSS_PATH = Path(__file__).with_name("dashboard.css")
+
+
+@dataclass(frozen=True)
+class Settings:
+    client_id: str
+    client_secret: str
+    base_url: str
+    host: str
+    port: int
+    operator_ids: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_env(cls) -> Settings | None:
+        base_url = os.getenv("WEB_BASE_URL", "").rstrip("/")
+        if not base_url:
+            return None
+        url = urlsplit(base_url)
+        if (
+            not url.hostname or url.username is not None or url.path or url.query or url.fragment
+            or (url.scheme != "https" and not (
+                url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+            ))
+        ):
+            raise ValueError("WEB_BASE_URL には HTTPS のオリジンを設定してください。")
+        client_id = os.getenv("WEB_CLIENT_ID", "")
+        client_secret = os.getenv("WEB_CLIENT_SECRET", "")
+        if not client_id or not client_secret:
+            raise ValueError("WEB_CLIENT_ID と WEB_CLIENT_SECRET を設定してください。")
+        return cls(
+            client_id, client_secret, base_url,
+            os.getenv("WEB_BIND_HOST", "127.0.0.1"), int(os.getenv("WEB_PORT", "8080")),
+            frozenset(int(value.strip()) for value in os.getenv("WEB_OPERATOR_IDS", "").split(",")
+                      if value.strip()),
+        )
+
+    @property
+    def callback(self) -> str:
+        return f"{self.base_url}/oauth/callback"
+
+
+@dataclass(frozen=True)
+class Session:
+    user_id: int
+    display_name: str
+    guild_ids: frozenset[int]
+    csrf: str
+
+
+class Dashboard:
+    def __init__(self, bot: commands.Bot, db: Database, settings: Settings, http: ClientSession):
+        self.bot = bot
+        self.db = db
+        self.settings = settings
+        self.http = http
+        self.login_attempts: dict[str, tuple[float, str]] = {}
+        self.sessions: dict[str, tuple[float, Session]] = {}
+
+    def app(self) -> web.Application:
+        app = web.Application(middlewares=[response_headers], client_max_size=16 * 1024)
+        app.add_routes([
+            web.get("/", self.index),
+            web.get("/dashboard.css", self.styles),
+            web.get("/login", self.login, allow_head=False),
+            web.get("/oauth/callback", self.callback),
+            web.post("/logout", self.logout),
+            web.post("/profiles", self.save_profiles),
+            web.get("/channels", self.channels),
+            web.post("/channels", self.save_channel),
+            web.get("/migration", self.migration),
+            web.post("/migration/offer", self.offer_transfer),
+            web.post("/migration/preview", self.preview_transfer),
+            web.post("/migration/accept", self.accept_transfer),
+            web.post("/migration/backup", self.backup),
+        ])
+        return app
+
+    def set_cookie(self, response: web.StreamResponse, name: str, value: str, age: int) -> None:
+        response.set_cookie(
+            name, value, max_age=age, httponly=True, samesite="Lax",
+            secure=self.settings.base_url.startswith("https://"),
+        )
+
+    async def styles(self, _request: web.Request) -> web.Response:
+        return web.Response(text=CSS_PATH.read_text(encoding="utf-8"), content_type="text/css")
+
+    async def login(self, request: web.Request) -> web.StreamResponse:
+        self.login_attempts.pop(request.cookies.get(LOGIN_COOKIE, ""), None)
+        state = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(48)
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        remember(self.login_attempts, state, verifier, LOGIN_SECONDS)
+        query = urlencode({
+            "client_id": self.settings.client_id,
+            "response_type": "code",
+            "redirect_uri": self.settings.callback,
+            "scope": "identify guilds",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        })
+        response = web.HTTPSeeOther(f"https://discord.com/oauth2/authorize?{query}")
+        self.set_cookie(response, LOGIN_COOKIE, state, LOGIN_SECONDS)
+        return response
+
+    async def callback(self, request: web.Request) -> web.StreamResponse:
+        state = request.query.get("state", "")
+        if not state or state != request.cookies.get(LOGIN_COOKIE):
+            raise web.HTTPBadRequest(text="ログインを最初からやり直してください。")
+        attempt = self.login_attempts.pop(state, None)
+        if not attempt or attempt[0] <= monotonic():
+            raise web.HTTPBadRequest(text="ログインの有効期限が切れました。")
+        response = web.HTTPSeeOther("/")
+        response.del_cookie(LOGIN_COOKIE)
+        if "error" in request.query:
+            return response
+        if request.query.get("iss", "https://discord.com") != "https://discord.com":
+            raise web.HTTPBadRequest(text="Discord のログイン応答を確認できませんでした。")
+        code = request.query.get("code")
+        if not code:
+            raise web.HTTPBadRequest(text="Discord の認証コードを取得できませんでした。")
+        try:
+            async with self.http.post(f"{DISCORD_API}/oauth2/token", data={
+                "client_id": self.settings.client_id,
+                "client_secret": self.settings.client_secret,
+                "grant_type": "authorization_code",
+                "redirect_uri": self.settings.callback,
+                "code": code,
+                "code_verifier": attempt[1],
+            }, allow_redirects=False) as token_response:
+                token_response.raise_for_status()
+                token = (await token_response.json())["access_token"]
+            user = await self.discord_get("/users/@me", token)
+            guilds = await self.discord_get("/users/@me/guilds", token)
+            session = Session(
+                int(user["id"]), user.get("global_name") or user["username"],
+                frozenset(int(guild["id"]) for guild in guilds), secrets.token_urlsafe(32),
+            )
+        except (ClientError, TimeoutError, ValueError, KeyError, TypeError):
+            raise web.HTTPBadGateway(text="Discord に接続できませんでした。ログインをやり直してください。")
+        self.sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+        session_id = secrets.token_urlsafe(32)
+        remember(self.sessions, session_id, session, SESSION_SECONDS)
+        self.set_cookie(response, SESSION_COOKIE, session_id, SESSION_SECONDS)
+        return response
+
+    async def discord_get(self, path: str, token: str):
+        async with self.http.get(
+            f"{DISCORD_API}{path}", headers={"Authorization": f"Bearer {token}"}, allow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            return await response.json()
+
+    def session(self, request: web.Request) -> Session | None:
+        key = request.cookies.get(SESSION_COOKIE, "")
+        entry = self.sessions.get(key)
+        if entry and entry[0] > monotonic():
+            return entry[1]
+        self.sessions.pop(key, None)
+        return None
+
+    async def authorized_form(self, request: web.Request):
+        session = self.session(request)
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        form = await request.post()
+        csrf = form.get("csrf")
+        if not isinstance(csrf, str) or not secrets.compare_digest(csrf.encode(), session.csrf.encode()):
+            raise web.HTTPForbidden(text="ページを開き直してから操作してください。")
+        return session, form
+
+    async def logout(self, request: web.Request) -> web.StreamResponse:
+        await self.authorized_form(request)
+        self.sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+        response = web.HTTPSeeOther("/")
+        response.del_cookie(SESSION_COOKIE)
+        return response
+
+    def guild(self, session: Session, guild_id: int) -> discord.Guild:
+        if not self.bot.is_ready():
+            raise web.HTTPServiceUnavailable(text="Bot が Discord に接続するまでお待ちください。")
+        guild = self.bot.get_guild(guild_id) if guild_id in session.guild_ids else None
+        if guild is None or guild.unavailable:
+            raise web.HTTPForbidden(text="このサーバーは現在利用できません。")
+        return guild
+
+    async def member(self, guild: discord.Guild, session: Session) -> discord.Member:
+        try:
+            return await guild.fetch_member(session.user_id)
+        except (discord.NotFound, discord.Forbidden):
+            raise web.HTTPForbidden(text="サーバーの在籍を確認できませんでした。")
+        except discord.HTTPException:
+            raise web.HTTPBadGateway(text="Discord で在籍情報を確認できませんでした。")
+
+    async def index(self, request: web.Request) -> web.Response:
+        session = self.session(request)
+        if session is None:
+            return page("""
+                <section class="card sign-in">
+                  <h1>記念日通知</h1>
+                  <p>誕生日や活動記念日を一度登録すると、参加中の Discord サーバーでお祝いを受け取れます。</p>
+                  <form action="/login" method="get"><button>Discord でログイン</button></form>
+                </section>
+            """)
+        shared = await self.db.get_shared_profile(session.user_id)
+        profile = shared
+        candidates = await self.db.profiles_to_migrate(session.user_id) if shared is None else []
+        draft = request.query.get("import")
+        if draft is not None and shared is None:
+            source = 0 if draft == "0" else snowflake(draft)
+            profile = next((candidate for candidate in candidates if candidate.guild_id == source), None)
+            if profile is None:
+                raise web.HTTPNotFound(text="移行できるプロフィールが見つかりません。")
+        rows = []
+        settings = []
+        channels = {guild_id for guild_id, *_ in await self.db.all_channels()}
+        guilds = self.bot.guilds if self.bot.is_ready() else []
+        for guild in sorted(guilds, key=lambda item: item.name.casefold()):
+            if guild.unavailable:
+                continue
+            member = guild.get_member(session.user_id)
+            if member is None:
+                continue
+            name = escape(guild.name)
+            if guild.id in session.guild_ids and member.guild_permissions.manage_guild:
+                settings.append(f'<li><a href="/channels?guild={guild.id}">{name}</a></li>')
+            status = "通知先未設定"
+            if guild.id in channels:
+                status = "通知対象" if shared else "保存後に通知対象"
+            rows.append(f'<li><span>{name}</span><small>{status}</small></li>')
+        notice = '<p class="notice" role="status">設定を保存しました。</p>' if "saved" in request.query else ""
+        options = "".join(rows) or "<li>Bot と共通のサーバーが見つかりません。</li>"
+        fields = profile_fields(profile, session.display_name)
+        migration = profile_migration(candidates, self.bot)
+        creating = "1" if shared is None else "0"
+        server_settings = (
+            '<section class="card"><h2>通知チャンネル</h2><ul class="servers">'
+            + "".join(settings) + "</ul></section>" if settings else ""
+        )
+        return page(f'''
+            <div class="intro"><h1>記念日通知</h1>
+              <p>プロフィールを一度保存すると、本人と Bot が所属し、通知先を設定したサーバーで JST 00:00 のお祝いに使われます。</p>
+            </div>
+            {notice}
+            {migration}
+            <form action="/profiles" method="post" id="profile" class="profile-grid">
+              <input type="hidden" name="csrf" value="{session.csrf}">
+              <input type="hidden" name="create" value="{creating}">
+              <section class="card"><h2>プロフィール</h2>{fields}
+                <button>共通プロフィールを保存</button>
+              </section>
+              <section class="card"><h2>通知するサーバー</h2><ul class="servers">{options}</ul>
+              </section>
+            </form>
+            {server_settings}
+            <p><a href="/migration">移行</a></p>
+        ''', session)
+
+    async def save_profiles(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        name = form_text(form, "name").strip()
+        if not 1 <= len(name) <= 64:
+            raise web.HTTPBadRequest(text="表示名は1〜64文字で入力してください。")
+        try:
+            twitter = normalize_twitter(form_text(form, "twitter"))
+            birth_month, birth_day = parse_md_optional(form_text(form, "birthday"))
+            start_year, start_month, start_day = parse_ymd_optional(form_text(form, "start"))
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error))
+        saved = await self.db.save_shared_profile(
+            UserProfile(
+                0, session.user_id, name, twitter, birth_month, birth_day,
+                start_year, start_month, start_day, require_membership=True,
+            ),
+            create_only=form.get("create") == "1",
+        )
+        if not saved:
+            raise web.HTTPConflict(text="共通プロフィールは保存済みです。トップから内容を確認してください。")
+        return web.HTTPSeeOther("/?saved=1")
+
+    async def managed_guild(self, session: Session, guild_id: int) -> tuple[discord.Guild, discord.Member]:
+        guild = self.guild(session, guild_id)
+        member = await self.member(guild, session)
+        if not member.guild_permissions.manage_guild:
+            raise web.HTTPForbidden(text="通知先の変更にはサーバー管理権限が必要です。")
+        return guild, member
+
+    async def channels(self, request: web.Request) -> web.Response:
+        session = self.session(request)
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        guild, member = await self.managed_guild(session, snowflake(request.query.get("guild")))
+        current = await self.db.get_channel(guild.id)
+        options = []
+        for channel in guild.text_channels:
+            if channel.permissions_for(member).view_channel and can_post(channel, guild.me):
+                selected = " selected" if channel.id == current else ""
+                options.append(f'<option value="{channel.id}"{selected}>#{escape(channel.name)}</option>')
+        if not options:
+            return page(
+                '<section class="card"><h1>通知チャンネル</h1><p>Bot が送信できるチャンネルがありません。</p></section>',
+                session,
+            )
+        return page(f'''
+            <section class="card narrow"><h1>通知チャンネル</h1><p>{escape(guild.name)}</p>
+              <form action="/channels" method="post">
+                <input type="hidden" name="csrf" value="{session.csrf}">
+                <input type="hidden" name="guild" value="{guild.id}">
+                <label>投稿先<select name="channel" required>
+                  <option value="">チャンネルを選択</option>{"".join(options)}
+                </select></label>
+                <button>通知先を保存</button>
+              </form>
+            </section>
+        ''', session)
+
+    async def save_channel(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        guild, member = await self.managed_guild(session, snowflake(form.get("guild")))
+        channel = guild.get_channel(snowflake(form.get("channel")))
+        if (
+            not isinstance(channel, discord.TextChannel)
+            or not channel.permissions_for(member).view_channel
+            or not can_post(channel, guild.me)
+        ):
+            raise web.HTTPBadRequest(text="Bot が投稿できるチャンネルを選んでください。")
+        await self.db.set_channel(guild.id, channel.id)
+        return web.HTTPSeeOther("/?saved=1")
+
+    async def owned_guild(self, session: Session, guild_id: int) -> discord.Guild:
+        guild = self.guild(session, guild_id)
+        await self.member(guild, session)
+        if guild.owner_id != session.user_id:
+            raise web.HTTPForbidden(text="この操作は対象サーバーのオーナーが実施してください。")
+        return guild
+
+    async def migration(self, request: web.Request) -> web.StreamResponse:
+        session = self.session(request)
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        owned = [guild for guild in self.bot.guilds if
+                 guild.id in session.guild_ids and not guild.unavailable and guild.owner_id == session.user_id]
+        options = "".join(f'<option value="{guild.id}">{escape(guild.name)}</option>' for guild in owned)
+        csrf = csrf_field(session)
+        backup = ""
+        if session.user_id in self.settings.operator_ids:
+            backup = f'''
+                <section class="card"><h2>稼働ホストの移設</h2>
+                  <p>全サーバーのデータを含む SQLite バックアップを取得します。</p>
+                  <form action="/migration/backup" method="post">{csrf}
+                    <button>DB バックアップを取得</button>
+                  </form>
+                </section>
+            '''
+        transfer = f'''
+            <section class="card"><h2>移行コードを発行</h2>
+              <form action="/migration/offer" method="post">{csrf}
+                <label>移行元<select name="source" required>{options}</select></label>
+                <label>移行先の Discord サーバー ID<input name="target" inputmode="numeric" required></label>
+                <button>発行する</button>
+              </form>
+            </section>
+            <section class="card"><h2>移行を受け入れる</h2>
+              <form action="/migration/preview" method="post">{csrf}
+                <label>移行先<select name="target" required>{options}</select></label>
+                <label>移行コード<input name="token" autocomplete="off" maxlength="80" required></label>
+                <button>内容を確認</button>
+              </form>
+            </section>
+        ''' if options else "<p>サーバー間の設定移行は各サーバーのオーナーが操作します。</p>"
+        return page(f'''
+            <h1>移行</h1>
+            <p>サーバー間ではアバター取得元と旧プロフィールの不在通知設定を移行できます。</p>
+            <div class="profile-grid">{transfer}</div>{backup}
+        ''', session)
+
+    async def offer_transfer(self, request: web.Request) -> web.Response:
+        session, form = await self.authorized_form(request)
+        source = await self.owned_guild(session, snowflake(form.get("source")))
+        target_id = snowflake(form.get("target"))
+        target = self.bot.get_guild(target_id)
+        if target_id == source.id or target is None or target.unavailable:
+            raise web.HTTPBadRequest(text="Bot が参加している別のサーバー ID を指定してください。")
+        token = secrets.token_urlsafe(32)
+        now = int(time())
+        created = await self.db.offer_settings_transfer(
+            token_digest(token), source.id, target_id, now + 1800, now,
+        )
+        if not created:
+            raise web.HTTPBadRequest(text="移行元の通知チャンネルを設定してください。")
+        return page(f'''
+            <section class="card narrow"><h1>移行コード</h1>
+              <p>このコードは30分間有効です。移行先のオーナーに渡してください。</p>
+              <p><code>{escape(token)}</code></p><a href="/migration">移行に戻る</a>
+            </section>
+        ''', session)
+
+    async def preview_transfer(self, request: web.Request) -> web.Response:
+        session, form = await self.authorized_form(request)
+        target = await self.owned_guild(session, snowflake(form.get("target")))
+        token = form_text(form, "token").strip()
+        settings = await self.db.preview_settings_transfer(token_digest(token), target.id, int(time()))
+        if settings is None:
+            raise web.HTTPBadRequest(text="移行コードが無効か、有効期限が切れています。")
+        if await self.db.get_channel(target.id) is None:
+            raise web.HTTPBadRequest(text="先に移行先の通知チャンネルを設定してください。")
+        source_id, notify_absent, avatar_source = settings
+        absent = "有効" if notify_absent else "無効"
+        return page(f'''
+            <section class="card narrow"><h1>移行内容を確認</h1>
+              <p>移行元のサーバー ID {source_id} から {escape(target.name)} に反映します。</p>
+              <ul><li>旧プロフィールの不在通知 {absent}</li>
+                  <li>アバター取得元 {escape(avatar_source)}</li></ul>
+              <p>移行先の通知チャンネルとロール設定を使用します。</p>
+              <form action="/migration/accept" method="post">{csrf_field(session)}
+                <input type="hidden" name="target" value="{target.id}">
+                <input type="hidden" name="token" value="{escape(token)}">
+                <button>設定を反映する</button>
+              </form>
+            </section>
+        ''', session)
+
+    async def accept_transfer(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        target = await self.owned_guild(session, snowflake(form.get("target")))
+        token = form_text(form, "token").strip()
+        applied = await self.db.accept_settings_transfer(token_digest(token), target.id, int(time()))
+        if not applied:
+            raise web.HTTPConflict(text="設定を移行できませんでした。コードと通知チャンネルを確認してください。")
+        return web.HTTPSeeOther("/?saved=1")
+
+    async def backup(self, request: web.Request) -> web.Response:
+        session, _ = await self.authorized_form(request)
+        if session.user_id not in self.settings.operator_ids:
+            raise web.HTTPForbidden(text="DB バックアップの権限がありません。")
+        with tempfile.TemporaryDirectory(prefix="anniversary-backup-") as directory:
+            snapshot = Path(directory) / "anniversary-backup.db"
+            async with aiosqlite.connect(self.db.path) as source, aiosqlite.connect(snapshot) as destination:
+                await source.backup(destination)
+            data = await to_thread(snapshot.read_bytes)
+        return web.Response(
+            body=data, content_type="application/vnd.sqlite3",
+            headers={"Content-Disposition": 'attachment; filename="anniversary-backup.db"'},
+        )
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def csrf_field(session: Session) -> str:
+    return f'<input type="hidden" name="csrf" value="{session.csrf}">'
+
+
+def can_post(channel: discord.TextChannel, member: discord.Member | None) -> bool:
+    if member is None:
+        return False
+    permissions = channel.permissions_for(member)
+    return permissions.view_channel and permissions.send_messages and permissions.embed_links
+
+
+def remember(entries: dict, key: str, value, age: int) -> None:
+    now = monotonic()
+    while entries:
+        oldest = next(iter(entries))
+        if entries[oldest][0] > now:
+            break
+        del entries[oldest]
+    if len(entries) >= 4096:
+        del entries[next(iter(entries))]
+    entries[key] = (now + age, value)
+
+
+def snowflake(value) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        identifier = int(value)
+        if 0 < identifier <= 2**63 - 1:
+            return identifier
+    raise web.HTTPBadRequest(text="サーバーまたはチャンネルの指定が不正です。")
+
+
+def form_text(form, name: str) -> str:
+    value = form.get(name, "")
+    if not isinstance(value, str):
+        raise web.HTTPBadRequest(text="入力形式が不正です。")
+    return value
+
+
+def profile_fields(profile: UserProfile | None, display_name: str) -> str:
+    name = escape(profile.name if profile else display_name)
+    twitter = escape(profile.twitter_id or "") if profile else ""
+    birthday = (
+        f"{profile.birth_month:02d}/{profile.birth_day:02d}"
+        if profile and profile.birth_month and profile.birth_day else ""
+    )
+    start = (
+        f"{profile.start_year:04d}/{profile.start_month:02d}/{profile.start_day:02d}"
+        if profile and profile.start_year and profile.start_month and profile.start_day else ""
+    )
+    return f'''
+        <label>表示名<input name="name" value="{name}" maxlength="64" required></label>
+        <label>誕生日 <small>任意</small><input name="birthday" value="{birthday}" placeholder="04/15" maxlength="5"></label>
+        <label>活動開始日 <small>任意</small><input name="start" value="{start}" placeholder="2018/04/15" maxlength="10"></label>
+        <label>X（Twitter）ID <small>任意</small><input name="twitter" value="{twitter}" placeholder="@example" maxlength="16"></label>
+    '''
+
+
+def profile_migration(candidates: list[UserProfile], bot: commands.Bot) -> str:
+    if not candidates:
+        return ""
+    rows = []
+    for candidate in candidates:
+        guild = bot.get_guild(candidate.guild_id) if candidate.guild_id else None
+        source = guild.name if guild else (
+            f"サーバー {candidate.guild_id}" if candidate.guild_id else "旧バージョンの登録"
+        )
+        birthday = (
+            f"{candidate.birth_month:02d}/{candidate.birth_day:02d}"
+            if candidate.birth_month and candidate.birth_day else "未登録"
+        )
+        start = (
+            f"{candidate.start_year:04d}/{candidate.start_month:02d}/{candidate.start_day:02d}"
+            if candidate.start_year and candidate.start_month and candidate.start_day else "未登録"
+        )
+        rows.append(f'''
+            <li><span>{escape(source)} · {escape(candidate.name)}
+                <small>誕生日 {birthday} ／ 活動開始日 {start} ／ X {escape(candidate.twitter_id or "未登録")}</small>
+              </span><a href="/?import={candidate.guild_id}#profile">入力欄に読み込む</a></li>
+        ''')
+    return (
+        '<section class="card migration-sources"><h2>既存プロフィールを引き継ぐ</h2>'
+        '<p>使いたい内容を読み込み、確認してから共通プロフィールとして保存してください。</p>'
+        f'<ul class="servers">{"".join(rows)}</ul></section>'
+    )
+
+
+def page(content: str, session: Session | None = None, *, status: int = 200) -> web.Response:
+    account = ""
+    if session:
+        account = f'''
+            <form action="/logout" method="post" class="account">
+              <input type="hidden" name="csrf" value="{session.csrf}">
+              <span>{escape(session.display_name)}</span><button class="quiet">ログアウト</button>
+            </form>
+        '''
+    return web.Response(content_type="text/html", status=status, text=f'''
+        <!doctype html><html lang="ja"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>記念日通知 | AnniversaryBot</title><link rel="stylesheet" href="/dashboard.css">
+        </head><body><header><div class="bar"><a href="/">AnniversaryBot</a>{account}</div></header>
+        <main>{content}</main></body></html>
+    ''')
+
+
+@web.middleware
+async def response_headers(request: web.Request, handler):
+    try:
+        response = await handler(request)
+    except web.HTTPRedirection as redirect:
+        response = redirect
+    except web.HTTPException as error:
+        response = page(
+            f'<section class="card narrow"><h1>操作を完了できませんでした</h1>'
+            f'<p>{escape(error.text)}</p><a href="/">トップに戻る</a></section>',
+            status=error.status,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'self'; form-action 'self' https://discord.com; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    )
+    return response
+
+
+@asynccontextmanager
+async def run_dashboard(bot: commands.Bot, db: Database, settings: Settings | None):
+    if settings is None:
+        yield
+        return
+    async with ClientSession(timeout=ClientTimeout(total=10)) as http:
+        runner = web.AppRunner(Dashboard(bot, db, settings, http).app(), access_log=None)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, settings.host, settings.port).start()
+            yield
+        finally:
+            await runner.cleanup()

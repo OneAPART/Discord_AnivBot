@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timezone, timedelta
+from collections import defaultdict
+from datetime import date, datetime, time, timezone, timedelta
 
 import discord
 from discord.ext import commands, tasks
@@ -35,10 +36,10 @@ class AnniversaryCog(commands.Cog):
         today = datetime.now(JST).date()
         await self.run_for_date(today)
 
-    async def run_for_date(self, target_date) -> dict:
+    async def run_for_date(self, target_date: date) -> dict:
         """指定日付について通知ロジックを実行する。テスト・手動再実行用。
 
-        サーバーごとに DB を引き、対象がいるサーバーのみ通知する。
+        当日のプロフィールを取得し、対象がいるサーバーに通知する。
 
         Returns:
             集計結果 {'birthdays': int, 'anniversaries': int, 'channels': int}
@@ -46,6 +47,7 @@ class AnniversaryCog(commands.Cog):
         log.info("Notify run for: %s", target_date.isoformat())
         try:
             channels = await self.db.all_channels()
+            profiles = await self.db.notification_profiles(None, target_date.month, target_date.day)
         except Exception:
             log.exception("DB 取得に失敗しました")
             return {"birthdays": 0, "anniversaries": 0, "channels": 0}
@@ -53,18 +55,14 @@ class AnniversaryCog(commands.Cog):
         total_b = 0
         total_a = 0
         notified_channels = 0
+        by_guild: dict[int, list[UserProfile]] = defaultdict(list)
+        for profile in profiles:
+            by_guild[profile.guild_id].append(profile)
 
         for guild_id, channel_id, notify_absent, avatar_source in channels:
-            try:
-                birthdays = await self.db.find_birthdays(
-                    guild_id, target_date.month, target_date.day
-                )
-                anniversaries = await self.db.find_anniversaries(
-                    guild_id, target_date.month, target_date.day
-                )
-            except Exception:
-                log.exception("DB 検索失敗 guild=%s", guild_id)
-                continue
+            birthdays, anniversaries = self.eligible_targets(
+                guild_id, target_date, by_guild[guild_id] + by_guild[0]
+            )
 
             if not birthdays and not anniversaries:
                 continue
@@ -87,6 +85,23 @@ class AnniversaryCog(commands.Cog):
             "anniversaries": total_a,
             "channels": notified_channels,
         }
+
+    async def targets_for_date(self, guild_id: int, target_date: date):
+        profiles = await self.db.notification_profiles(guild_id, target_date.month, target_date.day)
+        return self.eligible_targets(guild_id, target_date, profiles)
+
+    def eligible_targets(self, guild_id: int, target_date: date, profiles: list[UserProfile]):
+        month, day = target_date.month, target_date.day
+        guild = self.bot.get_guild(guild_id)
+        members = {member.id for member in guild.members} if guild and not guild.unavailable else set()
+        eligible = [
+            profile for profile in profiles
+            if profile.guild_id != 0 or profile.user_id in members
+        ]
+        return (
+            [profile for profile in eligible if (profile.birth_month, profile.birth_day) == (month, day)],
+            [profile for profile in eligible if (profile.start_month, profile.start_day) == (month, day)],
+        )
 
     @daily_notify.before_loop
     async def _before(self) -> None:
@@ -125,7 +140,7 @@ class AnniversaryCog(commands.Cog):
 
         guild = self.bot.get_guild(guild_id)
         guild_member_ids: set[int] | None = (
-            {m.id for m in guild.members} if guild else None
+            {m.id for m in guild.members} if guild and not guild.unavailable else None
         )
 
         # ギルド未取得 (キャッシュミス / Intent不足等) の場合、notify_absent=True でなければ安全側で送信しない。
@@ -136,15 +151,15 @@ class AnniversaryCog(commands.Cog):
             )
             return
 
-        def _allowed(uid: int) -> bool:
-            if notify_absent:
+        def _allowed(profile: UserProfile) -> bool:
+            if notify_absent and not profile.require_membership:
                 return True
             if guild_member_ids is None:
                 return False
-            return uid in guild_member_ids
+            return profile.user_id in guild_member_ids
 
         for p in birthdays:
-            if not _allowed(p.user_id):
+            if not _allowed(p):
                 log.info(
                     "不在ユーザーのためスキップ (birthday) guild=%s user=%s",
                     guild_id, p.user_id,
@@ -156,7 +171,7 @@ class AnniversaryCog(commands.Cog):
             )
 
         for p in anniversaries:
-            if not _allowed(p.user_id):
+            if not _allowed(p):
                 log.info(
                     "不在ユーザーのためスキップ (anniversary) guild=%s user=%s",
                     guild_id, p.user_id,

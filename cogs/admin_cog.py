@@ -79,12 +79,7 @@ class AdminCog(commands.Cog):
 
         if dry_run:
             assert interaction.guild is not None
-            bdays = await self.db.find_birthdays(
-                interaction.guild.id, target.month, target.day
-            )
-            anns = await self.db.find_anniversaries(
-                interaction.guild.id, target.month, target.day
-            )
+            bdays, anns = await cog.targets_for_date(interaction.guild.id, target)
             await interaction.followup.send(
                 f"🧪 dry-run (このサーバーのみ): {target}\n"
                 f"- 誕生日対象: {len(bdays)} 名 ({', '.join(p.name for p in bdays) or 'なし'})\n"

@@ -173,9 +173,12 @@ class AnniversaryBot(commands.Bot):
 
 
 async def main() -> None:
+    from dashboard import Settings, run_dashboard
+
     if not TOKEN:
         raise SystemExit("DISCORD_TOKEN が未設定です。.env を作成してください。")
 
+    dashboard_settings = Settings.from_env()
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     db = Database(DB_PATH)
     await db.init()
@@ -191,7 +194,9 @@ async def main() -> None:
 
     bot = AnniversaryBot(db, notifier)
     try:
-        async with bot:
+        async with bot, run_dashboard(bot, db, dashboard_settings):
+            if dashboard_settings:
+                log.info("Web dashboard: %s", dashboard_settings.base_url)
             await bot.start(TOKEN)
     finally:
         await notifier.close()
