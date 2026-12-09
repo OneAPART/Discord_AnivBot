@@ -88,12 +88,12 @@ class AdminCog(commands.Cog):
             )
             return
 
-        result = await cog.run_for_date(target)
+        result = await cog.run_for_date(target, actor_id=interaction.user.id)
         await interaction.followup.send(
             f":white_check_mark: 実行完了 ({target})\n"
-            f"- 誕生日: {result['birthdays']} 件\n"
-            f"- 記念日: {result['anniversaries']} 件\n"
-            f"- 配信先チャンネル: {result['channels']} 件",
+            f"- 誕生日候補: {result['birthdays']} 件\n"
+            f"- 記念日候補: {result['anniversaries']} 件\n"
+            f"- 対象チャンネル: {result['channels']} 件",
             ephemeral=True,
         )
 

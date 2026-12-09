@@ -36,7 +36,7 @@ class AnniversaryCog(commands.Cog):
         today = datetime.now(JST).date()
         await self.run_for_date(today)
 
-    async def run_for_date(self, target_date: date) -> dict:
+    async def run_for_date(self, target_date: date, *, actor_id: int | None = None) -> dict:
         """指定日付について通知ロジックを実行する。テスト・手動再実行用。
 
         当日のプロフィールを取得し、対象がいるサーバーに通知する。
@@ -61,7 +61,7 @@ class AnniversaryCog(commands.Cog):
 
         for guild_id, channel_id, notify_absent, avatar_source in channels:
             birthdays, anniversaries = self.eligible_targets(
-                guild_id, target_date, by_guild[guild_id] + by_guild[0]
+                guild_id, target_date, by_guild[guild_id] + by_guild[0], notify_absent
             )
 
             if not birthdays and not anniversaries:
@@ -73,11 +73,11 @@ class AnniversaryCog(commands.Cog):
             await self._send_to_channel(
                 guild_id,
                 channel_id,
-                target_date.year,
+                target_date,
                 birthdays,
                 anniversaries,
-                notify_absent=notify_absent,
                 avatar_source=avatar_source,
+                actor_id=actor_id,
             )
 
         return {
@@ -88,15 +88,17 @@ class AnniversaryCog(commands.Cog):
 
     async def targets_for_date(self, guild_id: int, target_date: date):
         profiles = await self.db.notification_profiles(guild_id, target_date.month, target_date.day)
-        return self.eligible_targets(guild_id, target_date, profiles)
+        return self.eligible_targets(guild_id, target_date, profiles, await self.db.get_notify_absent(guild_id))
 
-    def eligible_targets(self, guild_id: int, target_date: date, profiles: list[UserProfile]):
+    def eligible_targets(
+        self, guild_id: int, target_date: date, profiles: list[UserProfile], notify_absent: bool,
+    ):
         month, day = target_date.month, target_date.day
         guild = self.bot.get_guild(guild_id)
         members = {member.id for member in guild.members} if guild and not guild.unavailable else set()
         eligible = [
             profile for profile in profiles
-            if profile.guild_id != 0 or profile.user_id in members
+            if profile.user_id in members or (notify_absent and not profile.require_membership)
         ]
         return (
             [profile for profile in eligible if (profile.birth_month, profile.birth_day) == (month, day)],
@@ -118,84 +120,92 @@ class AnniversaryCog(commands.Cog):
         self,
         guild_id: int,
         channel_id: int,
-        current_year: int,
+        target_date: date,
         birthdays: list[UserProfile],
         anniversaries: list[UserProfile],
-        notify_absent: bool = False,
         avatar_source: str = "twitter",
+        actor_id: int | None = None,
     ) -> None:
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden):
-                log.warning("guild=%s channel=%s が取得不可", guild_id, channel_id)
-                return
-            except Exception:
-                log.exception("channel 取得失敗 guild=%s", guild_id)
-                return
+        for kind, profiles in (("birthday", birthdays), ("anniversary", anniversaries)):
+            for profile in profiles:
+                try:
+                    await self._deliver(
+                        guild_id, channel_id, target_date, kind, profile, avatar_source, actor_id=actor_id,
+                    )
+                except Exception:
+                    log.exception("通知履歴の処理に失敗 guild=%s user=%s kind=%s", guild_id, profile.user_id, kind)
 
-        if not isinstance(channel, discord.abc.Messageable):
-            return
-
-        guild = self.bot.get_guild(guild_id)
-        guild_member_ids: set[int] | None = (
-            {m.id for m in guild.members} if guild and not guild.unavailable else None
+    async def retry_notification(self, guild_id: int, attempt_id: int, actor_id: int) -> str:
+        attempt = await self.db.get_notification_attempt(guild_id, attempt_id)
+        if attempt is None or attempt.status != "failed":
+            return "unavailable"
+        channel_id = await self.db.get_channel(guild_id)
+        if channel_id is None:
+            return "no_channel"
+        target_date = date.fromisoformat(attempt.target_date)
+        birthdays, anniversaries = await self.targets_for_date(guild_id, target_date)
+        profiles = birthdays if attempt.kind == "birthday" else anniversaries
+        profile = next((profile for profile in profiles if profile.user_id == attempt.user_id), None)
+        if profile is None:
+            return "not_eligible"
+        return await self._deliver(
+            guild_id, channel_id, target_date, attempt.kind, profile,
+            await self.db.get_avatar_source(guild_id), retry_id=attempt_id, actor_id=actor_id,
         )
 
-        # ギルド未取得 (キャッシュミス / Intent不足等) の場合、notify_absent=True でなければ安全側で送信しない。
-        if guild_member_ids is None and not notify_absent:
-            log.warning(
-                "guild=%s のメンバー一覧が取得できず、notify_absent=False のため送信をスキップしました",
-                guild_id,
-            )
-            return
+    async def _delivery_channel(self, guild_id: int, channel_id: int):
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(channel_id)
+        if isinstance(channel, discord.TextChannel) and channel.guild.id == guild_id:
+            return channel
+        return None
 
-        def _allowed(profile: UserProfile) -> bool:
-            if notify_absent and not profile.require_membership:
-                return True
-            if guild_member_ids is None:
-                return False
-            return profile.user_id in guild_member_ids
-
-        for p in birthdays:
-            if not _allowed(p):
-                log.info(
-                    "不在ユーザーのためスキップ (birthday) guild=%s user=%s",
-                    guild_id, p.user_id,
-                )
-                continue
-            member = guild.get_member(p.user_id) if guild else None
-            await self._safe_send(
-                channel, *self._birthday_payload(p, member, avatar_source)
-            )
-
-        for p in anniversaries:
-            if not _allowed(p):
-                log.info(
-                    "不在ユーザーのためスキップ (anniversary) guild=%s user=%s",
-                    guild_id, p.user_id,
-                )
-                continue
-            member = guild.get_member(p.user_id) if guild else None
-            await self._safe_send(
-                channel,
-                *self._anniversary_payload(p, current_year, member, avatar_source),
-            )
-
-    async def _safe_send(
-        self,
-        channel: discord.abc.Messageable,
-        content: str,
-        embed: discord.Embed,
-        view: discord.ui.View | None,
-    ) -> None:
+    async def _deliver(
+        self, guild_id: int, channel_id: int, target_date: date, kind: str,
+        profile: UserProfile, avatar_source: str, *, retry_id: int | None = None,
+        actor_id: int | None = None,
+    ) -> str:
+        attempt_id = await self.db.claim_notification(
+            guild_id, target_date.isoformat(), profile.user_id, kind, channel_id,
+            retry_id=retry_id, actor_id=actor_id,
+        )
+        if attempt_id is None:
+            return "unavailable"
+        status, reason, message_id = "failed", None, None
         try:
-            await channel.send(content=content, embed=embed, view=view)
-        except discord.Forbidden:
-            log.warning("送信権限なし channel=%s", getattr(channel, "id", "?"))
-        except Exception:
-            log.exception("通知送信失敗")
+            channel = await self._delivery_channel(guild_id, channel_id)
+            guild = self.bot.get_guild(guild_id)
+            member = guild.get_member(profile.user_id) if guild else None
+            if channel is None:
+                reason = "channel_unavailable"
+            elif profile.require_membership and (member is None or guild.unavailable):
+                reason = "recipient_unavailable"
+            else:
+                if kind == "birthday":
+                    content, embed, view = self._birthday_payload(profile, member, avatar_source)
+                else:
+                    content, embed, view = self._anniversary_payload(profile, target_date.year, member, avatar_source)
+        except Exception as error:
+            reason = type(error).__name__
+        else:
+            if reason is None:
+                try:
+                    message = await channel.send(
+                        content=content, embed=embed, view=view,
+                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    )
+                    status, message_id = "sent", message.id
+                except Exception as error:
+                    if not isinstance(error, discord.HTTPException) or not 400 <= error.status < 500:
+                        status = "unknown"
+                    reason = type(error).__name__
+        await self.db.finish_notification(attempt_id, status, message_id=message_id, reason=reason)
+        if status == "sent":
+            log.info("通知送信済み guild=%s attempt=%s message=%s", guild_id, attempt_id, message_id)
+        else:
+            log.warning("通知結果=%s guild=%s attempt=%s reason=%s", status, guild_id, attempt_id, reason)
+        return status
 
     # --------------------------------------------------------------
     # Payload builders

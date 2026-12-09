@@ -11,6 +11,7 @@ import tempfile
 from asyncio import Lock, TimeoutError, to_thread
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from time import monotonic, time
@@ -21,6 +22,7 @@ import discord
 from aiohttp import BodyPartReader, ClientError, ClientSession, ClientTimeout, web
 from discord.ext import commands
 
+from cogs.anniversary_cog import AnniversaryCog, JST
 from db.database import Database, UserProfile, can_create_from_profile, profile_source_revision
 from db.restore import MAX_UPLOAD_BYTES, RestoreStore
 from utils.validators import normalize_twitter, parse_md_optional, parse_ymd_optional
@@ -34,6 +36,24 @@ LOGIN_SECONDS = 10 * 60
 CSS_PATH = Path(__file__).with_name("dashboard.css")
 log = logging.getLogger(__name__)
 PROFILE_PAGE_SIZE = 25
+NOTIFICATION_STATUS_LABELS = {
+    "sending": "処理中・結果未確定", "sent": "送信済み",
+    "failed": "送信失敗", "unknown": "送信結果未確定",
+}
+NOTIFICATION_RETRY_LABELS = {
+    "sent": "再送しました。",
+    "failed": "再送に失敗しました。最新の記録を確認してください。",
+    "unknown": "再送結果を確認できませんでした。Discord の通知チャンネルを確認してください。",
+    "unavailable": "この記録は再送できません。最新の記録を確認してください。",
+    "no_channel": "通知チャンネルを設定してから再送してください。",
+    "not_eligible": "現在のプロフィール・在籍条件では、この通知の対象外です。",
+}
+NOTIFICATION_REASON_LABELS = {
+    "channel_unavailable": "チャンネルを取得できません",
+    "recipient_unavailable": "対象者の在籍を確認できません",
+    "Forbidden": "Bot の権限が不足しています",
+    "NotFound": "チャンネルが見つかりません",
+}
 
 
 @dataclass(frozen=True)
@@ -104,6 +124,9 @@ class Dashboard:
             web.post("/profiles", self.save_profiles),
             web.get("/channels", self.channels),
             web.post("/channels", self.save_channel),
+            web.get("/notifications", self.notification_history),
+            web.get("/notifications/today", self.notifications_today),
+            web.post("/notifications/retry", self.retry_notification),
             web.get("/migration", self.migration),
             web.post("/migration/offer", self.offer_transfer),
             web.post("/migration/preview", self.preview_transfer),
@@ -268,7 +291,10 @@ class Dashboard:
                 continue
             name = escape(guild.name)
             if guild.id in session.guild_ids and member.guild_permissions.manage_guild:
-                settings.append(f'<li><a href="/channels?guild={guild.id}">{name}</a></li>')
+                settings.append(f'''
+                    <li><a href="/channels?guild={guild.id}">{name}</a>
+                        <a href="/notifications?guild={guild.id}">通知履歴・今日の対象者</a></li>
+                ''')
             status = "通知先未設定"
             if guild.id in channels:
                 status = "通知対象" if shared else "保存後に通知対象"
@@ -327,7 +353,7 @@ class Dashboard:
         guild = self.guild(session, guild_id)
         member = await self.member(guild, session)
         if not member.guild_permissions.manage_guild:
-            raise web.HTTPForbidden(text="通知先の変更にはサーバー管理権限が必要です。")
+            raise web.HTTPForbidden(text="この操作にはサーバー管理権限が必要です。")
         return guild, member
 
     async def channels(self, request: web.Request) -> web.Response:
@@ -371,6 +397,99 @@ class Dashboard:
             raise web.HTTPBadRequest(text="Bot が投稿できるチャンネルを選んでください。")
         await self.db.set_channel(guild.id, channel.id)
         return web.HTTPSeeOther("/?saved=1")
+
+    def notification_cog(self) -> AnniversaryCog:
+        cog = self.bot.get_cog("AnniversaryCog")
+        if cog is None:
+            raise web.HTTPServiceUnavailable(text="通知機能の準備ができていません。")
+        return cog
+
+    async def notification_history(self, request: web.Request) -> web.Response:
+        session = self.session(request)
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        guild, _ = await self.managed_guild(session, snowflake(request.query.get("guild")))
+        before = snowflake(request.query["before"]) if "before" in request.query else None
+        history = await self.db.list_notification_attempts(guild.id, before=before, limit=31)
+        rows = []
+        for entry, retryable in history[:30]:
+            retry = ""
+            if retryable:
+                retry = f'''
+                    <form action="/notifications/retry" method="post">{csrf_field(session)}
+                      <input type="hidden" name="guild" value="{guild.id}">
+                      <input type="hidden" name="attempt" value="{entry.id}">
+                      <button aria-label="送信記録 {entry.id} を再送">再送</button>
+                    </form>
+                '''
+            if entry.message_id:
+                retry = f'<a href="https://discord.com/channels/{guild.id}/{entry.channel_id}/{entry.message_id}">投稿を開く</a>'
+            kind = "誕生日" if entry.kind == "birthday" else "活動記念日"
+            status = NOTIFICATION_STATUS_LABELS[entry.status]
+            reason = NOTIFICATION_REASON_LABELS.get(entry.reason, entry.reason)
+            actor = str(entry.actor_id) if entry.actor_id else "Bot"
+            timestamp = datetime.fromisoformat(entry.finished_at or entry.started_at)
+            local_time = timestamp.replace(tzinfo=timezone.utc).astimezone(JST).strftime("%Y-%m-%d %H:%M:%S")
+            rows.append(f'''
+                <tr><td>{escape(entry.target_date)}</td><td>{entry.user_id} · {kind}</td>
+                    <td>{status}{f" · {escape(reason)}" if reason else ""}</td>
+                    <td>{local_time}</td>
+                    <td>{actor}</td><td>{entry.channel_id}</td><td>{retry}</td></tr>
+            ''')
+        if not rows:
+            rows.append('<tr><td colspan="7">送信記録がありません。</td></tr>')
+        next_link = ""
+        if len(history) > 30:
+            next_link = f'<a href="/notifications?guild={guild.id}&amp;before={history[29][0].id}">以前の記録</a>'
+        result = NOTIFICATION_RETRY_LABELS.get(request.query.get("result", ""))
+        notice = f'<p class="notice" role="status">{result}</p>' if result else ""
+        return page(f'''
+            <div class="intro"><a href="/">トップに戻る</a><h1>通知履歴</h1><p>{escape(guild.name)}</p></div>
+            {notice}
+            <section class="card">
+              <form method="get" action="/notifications/today">
+                <input type="hidden" name="guild" value="{guild.id}">
+                <button>今日の誕生日・活動記念日を表示</button>
+              </form>
+              <div class="table-scroll"><table>
+                <thead><tr><th scope="col">通知日（日本時間）</th><th scope="col">対象ユーザーと種別</th>
+                  <th scope="col">結果</th><th scope="col">記録時刻（日本時間）</th><th scope="col">操作した人</th>
+                  <th scope="col">チャンネル ID</th><th scope="col">操作</th></tr></thead>
+                <tbody>{"".join(rows)}</tbody>
+              </table></div>
+              <nav class="profile-pages" aria-label="送信履歴のページ">
+                <a href="/notifications?guild={guild.id}">最新の記録</a>{next_link}
+              </nav>
+            </section>
+        ''', session)
+
+    async def notifications_today(self, request: web.Request) -> web.Response:
+        session = self.session(request)
+        if session is None:
+            raise web.HTTPSeeOther("/")
+        guild, _ = await self.managed_guild(session, snowflake(request.query.get("guild")))
+        today = datetime.now(JST).date()
+        birthdays, anniversaries = await self.notification_cog().targets_for_date(guild.id, today)
+        listing = []
+        for label, profiles in (("誕生日", birthdays), ("活動記念日", anniversaries)):
+            names = "".join(f"<li>{escape(profile.name)} <small>{profile.user_id}</small></li>" for profile in profiles)
+            body = f'<ul class="servers">{names}</ul>' if names else "<p>対象者はいません。</p>"
+            listing.append(f'<section class="card"><h2>{label} · {len(profiles)} 名</h2>{body}</section>')
+        configured = await self.db.get_channel(guild.id)
+        note = "" if configured else "<p>このサーバーの通知チャンネルは未設定です。</p>"
+        return page(f'''
+            <div class="intro"><a href="/notifications?guild={guild.id}">通知履歴に戻る</a>
+              <h1>今日の誕生日・活動記念日</h1><p>{today.isoformat()}（日本時間）· {escape(guild.name)}</p>{note}
+            </div>
+            <div class="profile-grid">{"".join(listing)}</div>
+        ''', session)
+
+    async def retry_notification(self, request: web.Request) -> web.StreamResponse:
+        session, form = await self.authorized_form(request)
+        guild, _ = await self.managed_guild(session, snowflake(form.get("guild")))
+        attempt_id = snowflake(form.get("attempt"))
+        result = await self.notification_cog().retry_notification(guild.id, attempt_id, session.user_id)
+        return web.HTTPSeeOther(f"/notifications?guild={guild.id}&result={result}")
 
     async def owned_guild(self, session: Session, guild_id: int) -> discord.Guild:
         guild = self.guild(session, guild_id)

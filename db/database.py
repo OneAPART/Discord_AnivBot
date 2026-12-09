@@ -69,6 +69,28 @@ CREATE TABLE IF NOT EXISTS server_setting_transfers (
     expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notification_attempts (
+    id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    target_date TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('birthday', 'anniversary')),
+    channel_id INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('sending', 'sent', 'failed', 'unknown')),
+    actor_id INTEGER,
+    message_id INTEGER,
+    reason TEXT,
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_notification_history ON notification_attempts(guild_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_event
+    ON notification_attempts(guild_id, target_date, user_id, kind, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_delivery
+    ON notification_attempts(guild_id, target_date, user_id, kind)
+    WHERE status IN ('sending', 'sent', 'unknown');
+
 CREATE INDEX IF NOT EXISTS idx_birth      ON user_profiles(guild_id, birth_month, birth_day);
 CREATE INDEX IF NOT EXISTS idx_start_date ON user_profiles(guild_id, start_month, start_day);
 CREATE INDEX IF NOT EXISTS idx_profile_user ON user_profiles(user_id);
@@ -100,6 +122,22 @@ class CommandPermission:
     command_name: str
     mode: str
     role_ids: list[int]
+
+
+@dataclass(frozen=True)
+class NotificationAttempt:
+    id: int
+    guild_id: int
+    target_date: str
+    user_id: int
+    kind: str
+    channel_id: int
+    status: str
+    actor_id: int | None
+    message_id: int | None
+    reason: str | None
+    started_at: str
+    finished_at: str | None
 
 
 @dataclass(frozen=True)
@@ -622,6 +660,80 @@ class Database:
             await db.execute("DELETE FROM server_setting_transfers WHERE token_hash = ?", (token_hash,))
             await db.commit()
         return True
+
+    # ---------- notification_attempts ----------
+    async def claim_notification(
+        self, guild_id: int, target_date: str, user_id: int, kind: str, channel_id: int,
+        *, retry_id: int | None = None, actor_id: int | None = None,
+    ) -> int | None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                """SELECT id, status FROM notification_attempts
+                   WHERE guild_id = ? AND target_date = ? AND user_id = ? AND kind = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (guild_id, target_date, user_id, kind),
+            ) as cur:
+                latest = await cur.fetchone()
+            if (retry_id is None and latest is not None) or (
+                retry_id is not None and latest != (retry_id, "failed")
+            ):
+                return None
+            async with db.execute(
+                """INSERT INTO notification_attempts
+                       (guild_id, target_date, user_id, kind, channel_id, status, actor_id)
+                   VALUES (?, ?, ?, ?, ?, 'sending', ?)""",
+                (guild_id, target_date, user_id, kind, channel_id, actor_id),
+            ) as cur:
+                attempt_id = cur.lastrowid
+            await db.commit()
+            return attempt_id
+
+    async def finish_notification(
+        self, attempt_id: int, status: str, *, message_id: int | None = None, reason: str | None = None,
+    ) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                """UPDATE notification_attempts
+                   SET status = ?, message_id = ?, reason = ?, finished_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status = 'sending'""",
+                (status, message_id, reason, attempt_id),
+            )
+            await db.commit()
+
+    async def get_notification_attempt(self, guild_id: int, attempt_id: int) -> NotificationAttempt | None:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM notification_attempts WHERE guild_id = ? AND id = ?", (guild_id, attempt_id)
+            ) as cur:
+                row = await cur.fetchone()
+        return NotificationAttempt(**dict(row)) if row else None
+
+    async def list_notification_attempts(
+        self, guild_id: int, *, before: int | None = None, limit: int = 30,
+    ) -> list[tuple[NotificationAttempt, bool]]:
+        before_clause = "AND history.id < ?" if before is not None else ""
+        params = (guild_id, before, limit) if before is not None else (guild_id, limit)
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"""SELECT history.*, history.status = 'failed' AND NOT EXISTS (
+                        SELECT 1 FROM notification_attempts AS newer
+                        WHERE newer.guild_id = history.guild_id AND newer.target_date = history.target_date
+                          AND newer.user_id = history.user_id AND newer.kind = history.kind AND newer.id > history.id
+                    ) AS retryable
+                    FROM notification_attempts AS history WHERE history.guild_id = ? {before_clause}
+                    ORDER BY history.id DESC LIMIT ?""",
+                params,
+            ) as cur:
+                rows = await cur.fetchall()
+        entries = []
+        for row in rows:
+            entry = dict(row)
+            retryable = bool(entry.pop("retryable"))
+            entries.append((NotificationAttempt(**entry), retryable))
+        return entries
 
     # ---------- command_permissions ----------
     async def set_permission(

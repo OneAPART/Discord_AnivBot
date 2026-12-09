@@ -1,8 +1,10 @@
 """通知集計ロジックのテスト（Discord 部分はモック）。"""
+from asyncio import gather
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
 from db.database import Database, UserProfile
@@ -28,7 +30,8 @@ def _profile(guild_id, user_id, **kw):
 
 def _make_cog(db):
     cog = AnniversaryCog.__new__(AnniversaryCog)
-    cog.bot = SimpleNamespace(get_guild=lambda _id: None)
+    members = [SimpleNamespace(id=user_id) for user_id in (1, 10, 20)]
+    cog.bot = SimpleNamespace(get_guild=lambda _id: SimpleNamespace(unavailable=False, members=members))
     cog.db = db
     cog._send_to_channel = AsyncMock()
     return cog
@@ -71,15 +74,14 @@ async def test_isolated_per_guild(db):
     assert cog._send_to_channel.await_count == 2
 
 
-async def test_notify_absent_passed_through(db):
+async def test_notify_absent_includes_legacy_profiles(db):
     await db.upsert_profile(_profile(10, 1, birth_month=5, birth_day=5))
     await db.set_channel(10, 100)
     await db.set_notify_absent(10, True)
 
     cog = _make_cog(db)
-    await cog.run_for_date(date(2026, 5, 5))
-    kwargs = cog._send_to_channel.await_args.kwargs
-    assert kwargs.get("notify_absent") is True
+    cog.bot.get_guild = lambda _id: None
+    assert (await cog.run_for_date(date(2026, 5, 5)))["birthdays"] == 1
 
 
 async def test_anniversary_year_calc(db):
@@ -90,7 +92,7 @@ async def test_anniversary_year_calc(db):
     result = await cog.run_for_date(date(2026, 5, 5))
     assert result["anniversaries"] == 1
     args = cog._send_to_channel.await_args.args
-    assert args[2] == 2026  # current_year
+    assert args[2] == date(2026, 5, 5)
 
 
 async def test_shared_dates_follow_membership_and_replace_legacy_dates(db):
@@ -113,3 +115,51 @@ async def test_shared_dates_follow_membership_and_replace_legacy_dates(db):
     assert await cog.targets_for_date(1, date(2026, 6, 1)) == ([], [])
     guilds[2].members.clear()
     assert (await cog.run_for_date(date(2026, 4, 15)))["channels"] == 1
+
+
+async def test_failed_notification_can_be_retried_once_and_keeps_attempt_history(db):
+    today = date(2026, 4, 15)
+    await db.set_channel(1, 100)
+    await db.upsert_profile(_profile(1, 10, start_month=None, start_day=None))
+    guild = SimpleNamespace(id=1, unavailable=False, members=[SimpleNamespace(id=10)], get_member=lambda _id: None)
+    original = MagicMock(spec=discord.TextChannel)
+    original.guild = guild
+    original.send = AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied"))
+    replacement = MagicMock(spec=discord.TextChannel)
+    replacement.guild = guild
+    replacement.send = AsyncMock(return_value=SimpleNamespace(id=555))
+    cog = AnniversaryCog.__new__(AnniversaryCog)
+    cog.db = db
+    cog.bot = SimpleNamespace(get_guild=lambda _id: guild, get_channel={100: original, 200: replacement}.get)
+
+    await cog.run_for_date(today)
+    [(attempt, retryable)] = await db.list_notification_attempts(1)
+    assert retryable and (attempt.status, attempt.reason) == ("failed", "Forbidden")
+    assert await cog.retry_notification(2, attempt.id, 42) == "unavailable"
+    await db.set_channel(1, 200)
+    results = await gather(*[cog.retry_notification(1, attempt.id, 42) for _ in range(2)])
+    assert sorted(results) == ["sent", "unavailable"]
+    replacement.send.assert_awaited_once()
+    await cog.run_for_date(today)
+    replacement.send.assert_awaited_once()
+    [(sent, sent_retryable), (failed, failed_retryable)] = await db.list_notification_attempts(1)
+    assert (sent.status, sent.channel_id, sent.message_id, sent.actor_id) == ("sent", 200, 555, 42)
+    assert not sent_retryable and not failed_retryable and failed.id == attempt.id
+
+
+async def test_uncertain_notification_does_not_offer_retry(db):
+    today = date(2026, 4, 15)
+    await db.set_channel(1, 100)
+    await db.upsert_profile(_profile(1, 10, start_month=None, start_day=None))
+    guild = SimpleNamespace(id=1, unavailable=False, members=[SimpleNamespace(id=10)], get_member=lambda _id: None)
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild = guild
+    channel.send = AsyncMock(side_effect=TimeoutError)
+    cog = AnniversaryCog.__new__(AnniversaryCog)
+    cog.db = db
+    cog.bot = SimpleNamespace(get_guild=lambda _id: guild, get_channel=lambda _id: channel)
+    await cog.run_for_date(today)
+    [(attempt, retryable)] = await db.list_notification_attempts(1)
+    assert attempt.status == "unknown" and not retryable
+    assert await cog.retry_notification(1, attempt.id, 42) == "unavailable"
+    channel.send.assert_awaited_once()

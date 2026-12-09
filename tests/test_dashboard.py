@@ -1,6 +1,6 @@
 from asyncio import get_running_loop
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,7 +14,7 @@ from aiohttp.base_protocol import BaseProtocol
 from aiohttp.test_utils import make_mocked_request
 from multidict import MultiDict, MultiDictProxy
 
-from cogs.anniversary_cog import AnniversaryCog
+from cogs.anniversary_cog import AnniversaryCog, JST
 from dashboard import LOGIN_COOKIE, Dashboard, Settings, response_headers, token_digest
 from db.database import Database, UserProfile, profile_source_revision
 from db.restore import RestoreStore
@@ -165,15 +165,68 @@ async def test_web_profile_requires_membership_even_when_absent_notifications_en
         UserProfile(1, 43, "Discord", None, 4, 15, None, None, None),
     ])
     await app.db.upsert_profile(UserProfile(1, 42, "Edited via Discord", None, 4, 15, None, None, None))
-    guild = SimpleNamespace(members=[], unavailable=False, get_member=lambda _id: None)
+    guild = SimpleNamespace(id=1, members=[], unavailable=False, get_member=lambda _id: None)
     channel = MagicMock(spec=discord.TextChannel)
+    channel.guild = guild
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=1234))
     cog = AnniversaryCog.__new__(AnniversaryCog)
     cog.bot = SimpleNamespace(get_channel=lambda _id: channel, get_guild=lambda _id: guild)
     cog.db = app.db
-    cog._safe_send = AsyncMock()
     await cog.run_for_date(date(2026, 4, 15))
-    cog._safe_send.assert_awaited_once()
-    assert "<@43>" in cog._safe_send.await_args.args[1]
+    channel.send.assert_awaited_once()
+    assert channel.send.await_args.kwargs["content"] == "<@43>"
+
+
+async def test_notification_management_checks_permission_and_only_previews_its_server(dashboard):
+    client, app, guilds, member = dashboard
+    session, _ = await authorize(client, app)
+    today = datetime.now(JST).date()
+    await app.db.set_channel(1, 100)
+    await app.db.set_channel(2, 200)
+    await app.db.upsert_profiles([
+        UserProfile(1, 42, "<今日の対象者>", None, today.month, today.day, None, None, None),
+        UserProfile(2, 91, "別サーバーの対象者", None, today.month, today.day, None, None, None),
+    ])
+    guilds[1].members = [member]
+    guilds[2].members = [SimpleNamespace(id=91)]
+    cog = AnniversaryCog.__new__(AnniversaryCog)
+    cog.db = app.db
+    cog.bot = app.bot
+    attempt = await app.db.claim_notification(1, today.isoformat(), 42, "birthday", 100)
+    await app.db.finish_notification(attempt, "failed", reason="Forbidden")
+    other_attempt = await app.db.claim_notification(2, today.isoformat(), 91, "birthday", 200)
+    await app.db.finish_notification(other_attempt, "failed", reason="Other guild")
+    app.bot.get_cog = lambda _name: cog
+    form = {"guild": "1", "attempt": str(attempt), "csrf": session.csrf}
+    path = "/notifications"
+    assert (await client.request("GET", path, params={"guild": "1"})).status == 403
+    assert (await client.request("GET", f"{path}/today", params={"guild": "1"})).status == 403
+    assert (await client.request("POST", f"{path}/retry", data=form)).status == 403
+
+    member.guild_permissions = discord.Permissions(manage_guild=True)
+    history = await client.request("GET", path, params={"guild": "1"})
+    assert history.status == 200
+    assert "送信失敗" in history.text and "今日の誕生日・活動記念日を表示" in history.text
+    assert "Other guild" not in history.text
+    preview = await client.request("GET", f"{path}/today", params={"guild": "1"})
+    assert preview.status == 200 and "&lt;今日の対象者&gt;" in preview.text
+    assert "別サーバーの対象者" not in preview.text
+    assert len(await app.db.list_notification_attempts(1)) == 1
+    assert (await client.request("POST", f"{path}/retry", data={**form, "csrf": "wrong"})).status == 403
+    cross_guild = await client.request("POST", f"{path}/retry", data={**form, "attempt": str(other_attempt)})
+    assert cross_guild.headers["Location"].endswith("result=unavailable")
+
+    member.display_avatar = SimpleNamespace(url="https://cdn.discordapp.com/embed/avatars/0.png")
+    channel = guilds[1].get_channel(100)
+    channel.guild = guilds[1]
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=555))
+    app.bot.get_channel = guilds[1].get_channel
+    retry = await client.request("POST", f"{path}/retry", data=form)
+    assert retry.headers["Location"].endswith("result=sent")
+    channel.send.assert_awaited_once()
+    updated = await client.request("GET", path, params={"guild": "1"})
+    assert "送信済み" in updated.text and "https://discord.com/channels/1/100/555" in updated.text
+    assert 'action="/notifications/retry"' not in updated.text
 
 
 async def test_migration_previews_only_own_data_and_keeps_legacy_values(dashboard):
