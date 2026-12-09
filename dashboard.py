@@ -281,9 +281,10 @@ class Dashboard:
                 raise web.HTTPNotFound(text="移行できるプロフィールが見つかりません。")
         rows = []
         settings = []
+        operator = session.user_id in self.settings.operator_ids
         channels = {guild_id for guild_id, *_ in await self.db.all_channels()}
-        guilds = self.bot.guilds if self.bot.is_ready() else []
-        for guild in sorted(guilds, key=lambda item: item.name.casefold()):
+        guilds = sorted(self.bot.guilds, key=lambda item: item.name.casefold()) if self.bot.is_ready() else []
+        for guild in guilds:
             if guild.unavailable:
                 continue
             member = guild.get_member(session.user_id)
@@ -291,9 +292,12 @@ class Dashboard:
                 continue
             name = escape(guild.name)
             if guild.id in session.guild_ids and member.guild_permissions.manage_guild:
+                notifications = "" if operator else (
+                    f'<a href="/notifications?guild={guild.id}">通知履歴・今日の対象者</a>'
+                )
                 settings.append(f'''
                     <li><a href="/channels?guild={guild.id}">{name}</a>
-                        <a href="/notifications?guild={guild.id}">通知履歴・今日の対象者</a></li>
+                        {notifications}</li>
                 ''')
             status = "通知先未設定"
             if guild.id in channels:
@@ -308,6 +312,18 @@ class Dashboard:
             '<section class="card"><h2>通知チャンネル</h2><ul class="servers">'
             + "".join(settings) + "</ul></section>" if settings else ""
         )
+        operator_notifications = ""
+        if operator:
+            server_links = "".join(
+                f'<li><a href="/notifications?guild={guild.id}">{escape(guild.name)}</a><small>{guild.id}</small></li>'
+                for guild in guilds
+            ) or "<li>Bot の参加サーバーを取得できません。</li>"
+            operator_notifications = f'''
+                <section id="all-notifications" class="card migration-sources">
+                  <h2>全サーバーの通知履歴・今日の対象者</h2>
+                  <ul class="servers">{server_links}</ul>
+                </section>
+            '''
         return page(f'''
             <div class="intro"><h1>記念日通知</h1>
               <p>プロフィールを一度保存すると、本人と Bot が所属し、通知先を設定したサーバーで JST 00:00 のお祝いに使われます。</p>
@@ -324,6 +340,7 @@ class Dashboard:
               </section>
             </form>
             {server_settings}
+            {operator_notifications}
             <p><a href="/migration">移行</a></p>
         ''', session)
 
@@ -404,11 +421,26 @@ class Dashboard:
             raise web.HTTPServiceUnavailable(text="通知機能の準備ができていません。")
         return cog
 
+    async def notification_guild(
+        self, session: Session, guild_id: int, *, history_only: bool = False,
+    ) -> discord.Guild:
+        if session.user_id not in self.settings.operator_ids:
+            guild, _ = await self.managed_guild(session, guild_id)
+            return guild
+        if not self.bot.is_ready():
+            raise web.HTTPServiceUnavailable(text="Bot が Discord に接続するまでお待ちください。")
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            raise web.HTTPForbidden(text="Bot が参加していないサーバーです。")
+        if guild.unavailable and not history_only:
+            raise web.HTTPServiceUnavailable(text="Discord のサーバー情報を取得できません。しばらくしてからお試しください。")
+        return guild
+
     async def notification_history(self, request: web.Request) -> web.Response:
         session = self.session(request)
         if session is None:
             raise web.HTTPSeeOther("/")
-        guild, _ = await self.managed_guild(session, snowflake(request.query.get("guild")))
+        guild = await self.notification_guild(session, snowflake(request.query.get("guild")), history_only=True)
         before = snowflake(request.query["before"]) if "before" in request.query else None
         history = await self.db.list_notification_attempts(guild.id, before=before, limit=31)
         rows = []
@@ -467,7 +499,7 @@ class Dashboard:
         session = self.session(request)
         if session is None:
             raise web.HTTPSeeOther("/")
-        guild, _ = await self.managed_guild(session, snowflake(request.query.get("guild")))
+        guild = await self.notification_guild(session, snowflake(request.query.get("guild")))
         today = datetime.now(JST).date()
         birthdays, anniversaries = await self.notification_cog().targets_for_date(guild.id, today)
         listing = []
@@ -486,7 +518,7 @@ class Dashboard:
 
     async def retry_notification(self, request: web.Request) -> web.StreamResponse:
         session, form = await self.authorized_form(request)
-        guild, _ = await self.managed_guild(session, snowflake(form.get("guild")))
+        guild = await self.notification_guild(session, snowflake(form.get("guild")))
         attempt_id = snowflake(form.get("attempt"))
         result = await self.notification_cog().retry_notification(guild.id, attempt_id, session.user_id)
         return web.HTTPSeeOther(f"/notifications?guild={guild.id}&result={result}")
@@ -538,6 +570,9 @@ class Dashboard:
                 <section class="card migration-sources"><h2>プロフィール管理</h2>
                   <p>保存済みの登録を照会し、初回の共通プロフィールを作成できます。</p>
                   <a href="/migration/profiles">プロフィール照会・名寄せ</a>
+                </section>
+                <section class="card migration-sources"><h2>通知管理</h2>
+                  <a href="/#all-notifications">全サーバーの通知履歴・今日の対象者</a>
                 </section>
                 <section class="card"><h2>稼働ホストの移設</h2>
                   <p>全サーバーのデータを含む SQLite バックアップを取得します。</p>

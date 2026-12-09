@@ -229,6 +229,57 @@ async def test_notification_management_checks_permission_and_only_previews_its_s
     assert 'action="/notifications/retry"' not in updated.text
 
 
+async def test_operator_can_manage_notifications_without_guild_membership(dashboard):
+    client, app, guilds, _ = dashboard
+    session, _ = await authorize(client, app)
+    today = datetime.now(JST).date()
+    guild = guilds[3]
+    guild.members = [SimpleNamespace(id=53)]
+    await app.db.set_channel(3, 300)
+    await app.db.upsert_profile(UserProfile(3, 53, "外部サーバーの対象者", None, today.month, today.day, None, None, None))
+    attempt_id = await app.db.claim_notification(3, today.isoformat(), 53, "birthday", 300)
+    await app.db.finish_notification(attempt_id, "failed", reason="Forbidden")
+    old_attempt_id = await app.db.claim_notification(4, today.isoformat(), 54, "birthday", 400)
+    await app.db.finish_notification(old_attempt_id, "failed", reason="Forbidden")
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild = guild
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=555))
+    app.bot.get_channel = {300: channel}.get
+    cog = AnniversaryCog.__new__(AnniversaryCog)
+    cog.bot, cog.db = app.bot, app.db
+    app.bot.get_cog = lambda _name: cog
+    form = {"guild": "3", "attempt": str(attempt_id), "csrf": session.csrf}
+    path = "/notifications"
+
+    assert "guild 3" not in (await client.request("GET", "/")).text
+    assert (await client.request("GET", path, params={"guild": "3"})).status == 403
+    app.settings = replace(app.settings, operator_ids=frozenset({session.user_id}))
+    home = await client.request("GET", "/")
+    assert "全サーバーの通知履歴・今日の対象者" in home.text
+    assert f'href="{path}?guild=3">guild 3' in home.text
+    assert 'href="/channels?guild=3"' not in home.text
+
+    history = await client.request("GET", path, params={"guild": "3"})
+    assert history.status == 200 and "送信失敗" in history.text
+    preview = await client.request("GET", f"{path}/today", params={"guild": "3"})
+    assert preview.status == 200 and "外部サーバーの対象者" in preview.text
+    channel.send.assert_not_awaited()
+    retry = await client.request("POST", f"{path}/retry", data=form)
+    assert retry.headers["Location"].endswith("result=sent")
+    channel.send.assert_awaited_once()
+    history = await app.db.list_notification_attempts(3)
+    assert history[0][0].actor_id == session.user_id
+    guild.fetch_member.assert_not_awaited()
+
+    for route in (path, f"{path}/today"):
+        assert (await client.request("GET", route, params={"guild": "4"})).status == 403
+    old_form = {**form, "guild": "4", "attempt": str(old_attempt_id)}
+    assert (await client.request("POST", f"{path}/retry", data=old_form)).status == 403
+    guild.unavailable = True
+    assert (await client.request("GET", path, params={"guild": "3"})).status == 200
+    assert (await client.request("GET", f"{path}/today", params={"guild": "3"})).status == 503
+
+
 async def test_migration_previews_only_own_data_and_keeps_legacy_values(dashboard):
     client, app, _, _ = dashboard
     await app.db.upsert_profiles([
